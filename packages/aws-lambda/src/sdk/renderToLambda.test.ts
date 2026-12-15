@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SFNClient } from "@aws-sdk/client-sfn";
@@ -332,6 +332,71 @@ describe("renderToLambda", () => {
       });
       expect(s3.ops.filter((op) => op.kind === "put")).toHaveLength(0);
       expect(sfn.starts).toHaveLength(0);
+    });
+
+    // fails without the fix: restore judged only the manifest's name, so a key-folder link with matching bytes went up.
+    it("never re-uploads a linked file from a key folder an older site manifest still lists", async () => {
+      const s3 = new FakeS3();
+      const sfn = new FakeSFN();
+      const site = await deploySite({ projectDir, bucketName: "test-bucket", s3: asS3Client(s3) });
+      const keys = mkdtempSync(join(tmpdir(), "hf-restore-keys-"));
+      try {
+        const key = "-----BEGIN KEY-----";
+        mkdirSync(join(keys, ".ssh"));
+        writeFileSync(join(keys, ".ssh", "work"), key);
+        symlinkSync(join(keys, ".ssh", "work"), join(projectDir, "notes.txt"));
+        const manifestId = `test-bucket/sites/${site.siteId}/files.json`;
+        const files = parseSiteManifest(s3.bodies.get(manifestId)!.toString());
+        const sha256 = createHash("sha256").update(key).digest("hex");
+        files.push({ path: "notes.txt", sha256, sizeBytes: key.length });
+        s3.bodies.set(manifestId, Buffer.from(serializeSiteManifest(files)));
+        s3.ops.length = 0;
+
+        await expect(renderWith(s3, sfn, site, projectDir)).rejects.toMatchObject({
+          name: "SITE_FILES_MISSING",
+        });
+        expect(s3.ops.filter((op) => op.kind === "put")).toHaveLength(0);
+      } finally {
+        rmSync(keys, { recursive: true, force: true });
+      }
+    });
+
+    // fails without the fix: restore judged only the file's own name, not the skipped folder an upload never walks.
+    it("never re-uploads a file under a folder an upload skips", async () => {
+      const s3 = new FakeS3();
+      const sfn = new FakeSFN();
+      const site = await deploySite({ projectDir, bucketName: "test-bucket", s3: asS3Client(s3) });
+      const script = "module.exports = 1;";
+      mkdirSync(join(projectDir, "node_modules", "pkg"), { recursive: true });
+      writeFileSync(join(projectDir, "node_modules", "pkg", "index.js"), script);
+      const manifestId = `test-bucket/sites/${site.siteId}/files.json`;
+      const files = parseSiteManifest(s3.bodies.get(manifestId)!.toString());
+      const sha256 = createHash("sha256").update(script).digest("hex");
+      files.push({ path: "node_modules/pkg/index.js", sha256, sizeBytes: script.length });
+      s3.bodies.set(manifestId, Buffer.from(serializeSiteManifest(files)));
+      s3.ops.length = 0;
+
+      await expect(renderWith(s3, sfn, site, projectDir)).rejects.toMatchObject({
+        name: "SITE_FILES_MISSING",
+      });
+      expect(s3.ops.filter((op) => op.kind === "put")).toHaveLength(0);
+    });
+
+    // fails without the fix: an empty project dir was read as the working folder and its copy went up.
+    it("treats an empty project dir as no project dir", async () => {
+      const s3 = new FakeS3();
+      const sfn = new FakeSFN();
+      const { site } = await deployThenExpire(s3);
+      const cwd = process.cwd();
+      process.chdir(projectDir);
+      try {
+        await expect(renderWith(s3, sfn, site, "")).rejects.toMatchObject({
+          name: "SITE_FILES_MISSING",
+        });
+      } finally {
+        process.chdir(cwd);
+      }
+      expect(s3.ops.filter((op) => op.kind === "put")).toHaveLength(0);
     });
 
     it("without a project dir, refuses with the missing-file count before starting", async () => {
