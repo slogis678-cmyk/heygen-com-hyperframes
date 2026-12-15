@@ -1417,10 +1417,13 @@ describe("auth/oauth", () => {
       ]);
     });
 
-    it("treats HTTP 429 without an OAuth body as slow_down and honors Retry-After", async () => {
+    it("treats HTTP 429 with a slow_down body as slow_down and honors Retry-After", async () => {
       const responses = [
         deviceAuthorizationResponse(),
-        new Response("rate limited", { status: 429, headers: { "retry-after": "20" } }),
+        new Response(JSON.stringify({ error: "slow_down" }), {
+          status: 429,
+          headers: { "retry-after": "20" },
+        }),
         new Response(JSON.stringify({ access_token: "device-at" }), { status: 200 }),
       ];
       const fetchImpl = queuedFetch(responses);
@@ -1611,6 +1614,38 @@ describe("auth/oauth", () => {
       expect((await readStore()).source).toBe("absent");
     });
 
+    it("refuses an OAuth commit after a logout even when a later API-key-only write landed", async () => {
+      // Absent -> logout -> API-key write must still reject an OAuth flow that started before logout.
+      const absentStart = await storeGeneration();
+      await deleteStore();
+      await writeStore({ api_key: "hg_after_logout" });
+      await expect(
+        persistVerifiedOAuthSession(
+          { access_token: "stale_crossed_logout" },
+          { email: "a@example.com" },
+          absentStart,
+        ),
+      ).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+      const afterAbsent = await readStore();
+      expect(afterAbsent.credentials.oauth).toBeUndefined();
+      expect(afterAbsent.credentials.api_key).toBe("hg_after_logout");
+
+      // API-key-only -> logout -> API-key write must also reject an OAuth flow started before logout.
+      const keyStart = await storeGeneration();
+      await deleteStore();
+      await writeStore({ api_key: "hg_after_second_logout" });
+      await expect(
+        persistVerifiedOAuthSession(
+          { access_token: "stale_crossed_logout_2" },
+          { email: "b@example.com" },
+          keyStart,
+        ),
+      ).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+      const afterKey = await readStore();
+      expect(afterKey.credentials.oauth).toBeUndefined();
+      expect(afterKey.credentials.api_key).toBe("hg_after_second_logout");
+    });
+
     it("enforces same logout epoch at refresh entry and commit, and returns assigned login_id on legacy refresh", async () => {
       // 1. Entry epoch check: logout + re-install of identical tokens fails closed before fetch.
       await persistVerifiedOAuthSession(
@@ -1709,6 +1744,234 @@ describe("auth/oauth", () => {
       const diskLoginId = (await readStore()).credentials.oauth?.login_id;
       expect(diskLoginId).toBeTruthy();
       expect(refreshed.login_id).toBe(diskLoginId);
+    });
+
+    it("does not dispatch a device poll once sleep reaches expiresAt and tags timeout_unknown vs expired", async () => {
+      process.env["HYPERFRAMES_OAUTH_CLIENT_ID"] = "client-a";
+      let clock = 1_700_000_000_000;
+      const fetchSpy = vi.fn<typeof fetch>();
+      const { pollIssuedDeviceAuthorization } = await import("./oauth.js");
+
+      // Remaining time (2s) < interval (5s): sleep reaches expiresAt -> must NOT dispatch fetch.
+      await expect(
+        pollIssuedDeviceAuthorization(
+          {
+            deviceCode: "dc-expiring",
+            userCode: "EXPI-0001",
+            verificationUri: "https://app.heygen.com/oauth/device",
+            interval: 5,
+            expiresAt: clock + 2_000,
+          },
+          {
+            now: () => clock,
+            sleepImpl: async (ms) => {
+              clock += ms;
+            },
+            fetchImpl: fetchSpy,
+          },
+        ),
+      ).rejects.toMatchObject({ code: "DEVICE_AUTH_FAILED", pollOutcome: "expired" });
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // A fetch timeout where server outcome is unknown must tag pollOutcome="timeout_unknown".
+      const hangFetch: typeof fetch = (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          );
+        });
+      await expect(
+        pollIssuedDeviceAuthorization(
+          {
+            deviceCode: "dc-timeout",
+            userCode: "TIME-0002",
+            verificationUri: "https://app.heygen.com/oauth/device",
+            interval: 1,
+            expiresAt: clock + 60_000,
+          },
+          {
+            now: () => clock,
+            sleepImpl: async () => {},
+            requestTimeoutMs: 10,
+            fetchImpl: hangFetch,
+          },
+        ),
+      ).rejects.toMatchObject({ code: "DEVICE_AUTH_FAILED", pollOutcome: "timeout_unknown" });
+    });
+
+    const issuedFor = (deviceCode: string) => ({
+      deviceCode,
+      userCode: "POLL-0001",
+      verificationUri: "https://app.heygen.com/oauth/device",
+      interval: 1,
+      expiresAt: Date.now() + 60_000,
+    });
+    const errno = (code: string) => Object.assign(new Error(`connect ${code}`), { code });
+    const pollOnce = async (fetchImpl: typeof fetch) => {
+      process.env["HYPERFRAMES_OAUTH_CLIENT_ID"] = "client-a";
+      const { pollIssuedDeviceAuthorization } = await import("./oauth.js");
+      let clock = Date.now();
+      return pollIssuedDeviceAuthorization(issuedFor("dc-poll"), {
+        sleepImpl: async (ms) => {
+          clock += ms;
+        },
+        now: () => clock,
+        requestTimeoutMs: 50,
+        fetchImpl,
+      });
+    };
+
+    // fails without the fix: an unreadable 200 carried no outcome, so login released a possibly redeemed code.
+    it.each([
+      ["a body that is not JSON", "{not json"],
+      ["JSON without an access token", JSON.stringify({ token_type: "Bearer" })],
+    ])("tags a successful poll reply with %s as an unknown outcome", async (_label, body) => {
+      const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body, { status: 200 }));
+      await expect(pollOnce(fetchImpl)).rejects.toMatchObject({
+        code: "DEVICE_AUTH_FAILED",
+        pollOutcome: "unknown",
+      });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    });
+
+    // fails without the fix: every connection failure was transient, even one after the request went out.
+    it.each([
+      ["the connection dropped after sending", "ECONNRESET", "unknown"],
+      ["the host name did not resolve", "ENOTFOUND", "transient"],
+      ["the connection was refused", "ECONNREFUSED", "transient"],
+    ])("tags a poll where %s by its outcome", async (_label, code, outcome) => {
+      const cause = Object.assign(new Error(`connect ${code}`), { code });
+      await expect(
+        pollOnce(async () => {
+          throw new TypeError("fetch failed", { cause });
+        }),
+      ).rejects.toMatchObject({ code: "DEVICE_AUTH_FAILED", pollOutcome: outcome });
+    });
+
+    // fails without the fix: a gateway error after the request went out released a code the server may have redeemed.
+    it.each([429, 502, 503, 504])(
+      "tags a bare HTTP %i poll reply as an unknown outcome",
+      async (status) => {
+        await expect(
+          pollOnce(async () => new Response("bad gateway", { status })),
+        ).rejects.toMatchObject({ code: "DEVICE_AUTH_FAILED", pollOutcome: "unknown" });
+      },
+    );
+
+    // fails without the fix: the first text match in the chain chose DNS though the connection had dropped.
+    it.each([
+      [
+        "a reset over a lookup failure",
+        Object.assign(errno("ECONNRESET"), { cause: errno("ENOTFOUND") }),
+        "unknown",
+      ],
+      [
+        "refusals on every address",
+        new AggregateError([errno("ECONNREFUSED"), errno("ECONNREFUSED")]),
+        "transient",
+      ],
+      [
+        "a refusal and a reset",
+        new AggregateError([errno("ECONNREFUSED"), errno("ECONNRESET")]),
+        "unknown",
+      ],
+      ["a lookup failure named only in text", new Error("getaddrinfo ENOTFOUND api"), "unknown"],
+      [
+        "a refusal beside an uncoded error",
+        new AggregateError([errno("ECONNREFUSED"), new Error("?")]),
+        "unknown",
+      ],
+    ])(
+      "tags a poll that failed with %s by structured codes only",
+      async (_label, cause, outcome) => {
+        await expect(
+          pollOnce(async () => {
+            throw new TypeError("fetch failed", { cause });
+          }),
+        ).rejects.toMatchObject({ code: "DEVICE_AUTH_FAILED", pollOutcome: outcome });
+      },
+    );
+
+    // fails without the fix: a redirect was followed, so a later failure said nothing about the first send.
+    it("does not follow a redirect from the token endpoint, and treats it as unknown whatever it says", async () => {
+      const fetchImpl = vi.fn<typeof fetch>(
+        async () =>
+          new Response(JSON.stringify({ error: "authorization_pending" }), {
+            status: 307,
+            headers: { location: "https://elsewhere" },
+          }),
+      );
+      await expect(pollOnce(fetchImpl)).rejects.toMatchObject({ pollOutcome: "unknown" });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(fetchImpl.mock.calls[0]?.[1]?.redirect).toBe("manual");
+    });
+
+    // fails without the fix: a pending answer outside RFC 8628's HTTP 400 marked the code idle.
+    it("counts authorization_pending as unredeemed only from an HTTP 400", async () => {
+      const reply = () => Response.json({ error: "authorization_pending" }, { status: 401 });
+      await expect(pollOnce(async () => reply())).rejects.toMatchObject({ pollOutcome: "unknown" });
+    });
+
+    // fails without the fix: the poll still went out after the code expired while its marker was written.
+    it("sends no poll when the code expires while the poll is being marked in flight", async () => {
+      process.env["HYPERFRAMES_OAUTH_CLIENT_ID"] = "client-a";
+      const { pollIssuedDeviceAuthorization } = await import("./oauth.js");
+      const issued = issuedFor("dc-expiring");
+      let now = issued.expiresAt - 10_000;
+      const fetchImpl = vi.fn<typeof fetch>();
+      await expect(
+        pollIssuedDeviceAuthorization(issued, {
+          sleepImpl: async () => {},
+          now: () => now,
+          fetchImpl,
+          beforePoll: async () => {
+            now = issued.expiresAt;
+          },
+        }),
+      ).rejects.toMatchObject({ pollOutcome: "expired" });
+      expect(fetchImpl).not.toHaveBeenCalled();
+    });
+
+    it("marks a poll in flight before sending it and idle only after an unredeemed reply", async () => {
+      process.env["HYPERFRAMES_OAUTH_CLIENT_ID"] = "client-a";
+      const { pollIssuedDeviceAuthorization } = await import("./oauth.js");
+      const events: string[] = [];
+      const replies = [
+        Response.json({ error: "authorization_pending" }, { status: 400 }),
+        Response.json({ access_token: "at", token_type: "Bearer" }),
+      ];
+      await pollIssuedDeviceAuthorization(issuedFor("dc-marks"), {
+        sleepImpl: async () => {},
+        fetchImpl: async () => {
+          events.push("send");
+          return replies.shift()!;
+        },
+        beforePoll: async () => void events.push("in flight"),
+        afterUnredeemedPoll: async () => void events.push("idle"),
+      });
+      expect(events).toEqual(["in flight", "send", "idle", "in flight", "send"]);
+    });
+
+    // fails without the fix: the 429 status alone read as slow down, and the next poll redeemed the code.
+    it("keeps a request timeout as unknown when a 429 reply's body never arrives", async () => {
+      const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+        if (fetchImpl.mock.calls.length > 1) {
+          return new Response(JSON.stringify({ access_token: "late-at", token_type: "Bearer" }));
+        }
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () =>
+              controller.error(Object.assign(new Error("aborted"), { name: "AbortError" })),
+            );
+          },
+        });
+        return new Response(body, { status: 429 });
+      });
+      await expect(pollOnce(fetchImpl)).rejects.toMatchObject({
+        code: "DEVICE_AUTH_FAILED",
+        pollOutcome: "timeout_unknown",
+      });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
     });
   });
 });

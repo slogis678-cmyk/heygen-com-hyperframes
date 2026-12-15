@@ -1,49 +1,362 @@
 /**
  * A device code issued in one process and redeemed in a later one. Agent sandboxes
  * end the shell with each model turn, so the code is approved after its issuer is gone.
+ *
+ * All mutations and reads of the pending handoff file serialize under the store lock
+ * so credential commits and pending-file ownership never split.
  */
 
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
+import { join } from "node:path";
+import { oauthIdentity } from "./config.js";
+import { ErrInvalidStore, ErrLoginChanged } from "./errors.js";
+import { normalizeSafeVerificationUri, type IssuedDeviceAuthorization } from "./oauth.js";
 import { configDir } from "./paths.js";
-import type { IssuedDeviceAuthorization } from "./oauth.js";
+import {
+  classifyLockOwner,
+  createLockOwner,
+  logoutEpochOf,
+  readStoreSnapshotOrCorrupt,
+  sameLogoutEpoch,
+  withCredentialStoreLock,
+  writeRecordAtomic,
+  type Credentials,
+  type OAuthTokens,
+} from "./store.js";
+
+/** Verifier grace after `expiresAt` before a claimed handoff retires. */
+const CLAIM_VERIFY_GRACE_MS = 60_000;
 
 function pendingPath(): string {
   return join(configDir(), "device-login.json");
 }
 
-export async function savePendingDeviceLogin(issued: IssuedDeviceAuthorization): Promise<void> {
-  const path = pendingPath();
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, JSON.stringify(issued), { mode: 0o600 });
+export type PendingDeviceLogin = IssuedDeviceAuthorization & {
+  started: string;
+  priorLoginId?: string;
+  loginId: string;
+  clientId: string;
+  tokenEndpoint: string;
+  claimedBy?: string;
+  commitDeadline?: number;
+  /** True only while no token poll for this code can be in flight; absent means unproven. */
+  pollIdle?: boolean;
+};
+
+export type SavePendingResult =
+  | { saved: true; pending: PendingDeviceLogin }
+  | { saved: false; reason: "store_changed" | "already_pending" };
+
+export type ClaimPendingResult =
+  | { status: "claimed"; pending: PendingDeviceLogin }
+  | { status: "none"; started: string; priorOAuth?: OAuthTokens }
+  | { status: "consumed"; pending: PendingDeviceLogin; credentials: Credentials }
+  | { status: "in_progress"; pending: PendingDeviceLogin }
+  | { status: "stale"; pending: PendingDeviceLogin }
+  | { status: "config_mismatch"; pending: PendingDeviceLogin };
+
+const REQUIRED_STRINGS = [
+  "deviceCode",
+  "userCode",
+  "verificationUri",
+  "started",
+  "loginId",
+  "clientId",
+  "tokenEndpoint",
+] as const;
+
+const OPTIONAL_STRINGS = ["verificationUriComplete", "priorLoginId", "claimedBy"] as const;
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
 }
 
-/** The pending code, or null when there is none or it can no longer be approved. */
-export async function readPendingDeviceLogin(
-  now: number = Date.now(),
-): Promise<IssuedDeviceAuthorization | null> {
-  let parsed: Partial<IssuedDeviceAuthorization>;
+function isPositiveFinite(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function deadlineOf(pending: Pick<PendingDeviceLogin, "expiresAt" | "commitDeadline">): number {
+  return pending.commitDeadline ?? pending.expiresAt + CLAIM_VERIFY_GRACE_MS;
+}
+
+function hasPendingShape(obj: Record<string, unknown>): boolean {
+  if (!REQUIRED_STRINGS.every((k) => isNonEmptyString(obj[k]))) return false;
+  if (!OPTIONAL_STRINGS.every((k) => obj[k] === undefined || isNonEmptyString(obj[k]))) {
+    return false;
+  }
+  if (obj["commitDeadline"] !== undefined && !isPositiveFinite(obj["commitDeadline"])) {
+    return false;
+  }
+  if (obj["pollIdle"] !== undefined && typeof obj["pollIdle"] !== "boolean") return false;
+  return isPositiveFinite(obj["interval"]) && isPositiveFinite(obj["expiresAt"]);
+}
+
+function withSafeVerificationUris(record: PendingDeviceLogin): PendingDeviceLogin | null {
+  const safeUri = normalizeSafeVerificationUri(record.verificationUri);
+  if (!safeUri) return null;
+  if (record.verificationUriComplete === undefined) {
+    return { ...record, verificationUri: safeUri };
+  }
+  const safeComplete = normalizeSafeVerificationUri(record.verificationUriComplete);
+  if (!safeComplete) return null;
+  return { ...record, verificationUri: safeUri, verificationUriComplete: safeComplete };
+}
+
+function parsePending(raw: string): PendingDeviceLogin | null {
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(
-      await readFile(pendingPath(), "utf8"),
-    ) as Partial<IssuedDeviceAuthorization>;
+    parsed = JSON.parse(raw);
   } catch {
     return null;
   }
-  const valid =
-    typeof parsed.deviceCode === "string" &&
-    typeof parsed.userCode === "string" &&
-    typeof parsed.verificationUri === "string" &&
-    typeof parsed.interval === "number" &&
-    typeof parsed.expiresAt === "number" &&
-    parsed.expiresAt > now;
-  if (!valid) {
-    await clearPendingDeviceLogin();
-    return null;
-  }
-  return parsed as IssuedDeviceAuthorization;
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (!hasPendingShape(obj)) return null;
+  return withSafeVerificationUris(obj as unknown as PendingDeviceLogin);
 }
 
-export async function clearPendingDeviceLogin(): Promise<void> {
-  await rm(pendingPath(), { force: true });
+function matchesCurrentIdentity(pending: PendingDeviceLogin): boolean {
+  const identity = oauthIdentity();
+  return (
+    pending.clientId === identity.client_id && pending.tokenEndpoint === identity.token_endpoint
+  );
+}
+
+function isPendingCurrent(
+  pending: Pick<PendingDeviceLogin, "started" | "priorLoginId">,
+  currentGen: string,
+  currentLoginId: string | undefined,
+): boolean {
+  if (pending.started === currentGen) return true;
+  if (!sameLogoutEpoch(currentGen, pending.started)) return false;
+  return pending.priorLoginId !== undefined && currentLoginId === pending.priorLoginId;
+}
+
+function matchesStoredOAuthIdentity(oauth: OAuthTokens, pending: PendingDeviceLogin): boolean {
+  const clientOk = oauth.client_id === undefined || oauth.client_id === pending.clientId;
+  const endpointOk =
+    oauth.token_endpoint === undefined || oauth.token_endpoint === pending.tokenEndpoint;
+  return clientOk && endpointOk;
+}
+
+function matchesConsumedEpoch(currentGen: string, started: string): boolean {
+  if (sameLogoutEpoch(currentGen, started)) return true;
+  return logoutEpochOf(started) === null && logoutEpochOf(currentGen) !== null;
+}
+
+function isConsumedForCurrentSession(
+  pending: PendingDeviceLogin,
+  currentGen: string,
+  priorOAuth: OAuthTokens | undefined,
+): boolean {
+  if (!priorOAuth || priorOAuth.login_id !== pending.loginId) return false;
+  if (!matchesCurrentIdentity(pending)) return false;
+  if (!matchesStoredOAuthIdentity(priorOAuth, pending)) return false;
+  return matchesConsumedEpoch(currentGen, pending.started);
+}
+
+function matchesClaimedRecord(current: PendingDeviceLogin, expected: PendingDeviceLogin): boolean {
+  return (
+    current.deviceCode === expected.deviceCode &&
+    current.started === expected.started &&
+    current.loginId === expected.loginId &&
+    current.claimedBy !== undefined &&
+    current.claimedBy === expected.claimedBy &&
+    deadlineOf(current) === deadlineOf(expected) &&
+    matchesCurrentIdentity(current)
+  );
+}
+
+/** Reads the pending handoff file; only `ENOENT` maps to absent, all other I/O errors fail closed. */
+async function readPendingRawUnlocked(): Promise<string | null> {
+  try {
+    return await fs.readFile(pendingPath(), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw ErrInvalidStore(`Could not read pending device handoff: ${detail}`);
+  }
+}
+
+async function readPendingUnlocked(): Promise<PendingDeviceLogin | null> {
+  const raw = await readPendingRawUnlocked();
+  return raw === null ? null : parsePending(raw);
+}
+
+async function unlinkPendingBestEffort(): Promise<void> {
+  await fs.rm(pendingPath(), { force: true }).catch(() => {});
+}
+
+function readClock(now?: number | (() => number)): () => number {
+  if (typeof now === "function") return now;
+  return now === undefined ? Date.now : () => now;
+}
+
+async function isExistingLivePending(
+  existing: PendingDeviceLogin,
+  currentGen: string,
+  priorOAuth: OAuthTokens | undefined,
+  clock: () => number,
+): Promise<boolean> {
+  if (isConsumedForCurrentSession(existing, currentGen, priorOAuth)) return false;
+  if (!matchesCurrentIdentity(existing)) return false;
+  if (!isPendingCurrent(existing, currentGen, priorOAuth?.login_id)) return false;
+  if (existing.claimedBy) {
+    const state = await classifyLockOwner(existing.claimedBy);
+    if (state !== "dead") return clock() < deadlineOf(existing);
+  }
+  return existing.expiresAt > clock();
+}
+
+export async function savePendingDeviceLogin(
+  issued: IssuedDeviceAuthorization,
+  started: string,
+  priorLoginId?: string,
+  now?: number | (() => number),
+): Promise<SavePendingResult> {
+  const clock = readClock(now);
+  const identity = oauthIdentity();
+  const candidate: PendingDeviceLogin = {
+    ...issued,
+    started,
+    ...(priorLoginId ? { priorLoginId } : {}),
+    loginId: randomUUID(),
+    clientId: identity.client_id,
+    tokenEndpoint: identity.token_endpoint,
+    pollIdle: true,
+  };
+  return withCredentialStoreLock(async () => {
+    const { generation: currentGen, store } = await readStoreSnapshotOrCorrupt();
+    const priorOAuth = store?.credentials.oauth;
+    if (!isPendingCurrent(candidate, currentGen, priorOAuth?.login_id)) {
+      return { saved: false, reason: "store_changed" };
+    }
+    const existing = await readPendingUnlocked();
+    if (existing && (await isExistingLivePending(existing, currentGen, priorOAuth, clock))) {
+      return { saved: false, reason: "already_pending" };
+    }
+    await writeRecordAtomic(pendingPath(), JSON.stringify(candidate));
+    return { saved: true, pending: candidate };
+  });
+}
+
+async function evaluateClaimedOrUnclaimed(
+  parsed: PendingDeviceLogin,
+  currentGen: string,
+  priorOAuth: OAuthTokens | undefined,
+  clock: () => number,
+): Promise<ClaimPendingResult> {
+  if (parsed.claimedBy) {
+    const state = await classifyLockOwner(parsed.claimedBy);
+    if (state !== "dead") {
+      if (clock() < deadlineOf(parsed)) return { status: "in_progress", pending: parsed };
+      await unlinkPendingBestEffort();
+      return { status: "none", started: currentGen, priorOAuth };
+    }
+  }
+  if (parsed.expiresAt <= clock() || parsed.pollIdle !== true) {
+    await unlinkPendingBestEffort();
+    return { status: "none", started: currentGen, priorOAuth };
+  }
+  const claimed: PendingDeviceLogin = {
+    ...parsed,
+    claimedBy: await createLockOwner(),
+    commitDeadline: parsed.expiresAt + CLAIM_VERIFY_GRACE_MS,
+  };
+  await writeRecordAtomic(pendingPath(), JSON.stringify(claimed));
+  return { status: "claimed", pending: claimed };
+}
+
+/** Claim the pending handoff under the store lock; enforces one `commitDeadline` and 3-state owner liveness. */
+export async function claimPendingDeviceLogin(
+  now?: number | (() => number),
+): Promise<ClaimPendingResult> {
+  const clock = readClock(now);
+  return withCredentialStoreLock(async () => {
+    const { generation: currentGen, store } = await readStoreSnapshotOrCorrupt();
+    const priorOAuth = store?.credentials.oauth;
+    const raw = await readPendingRawUnlocked();
+    if (raw === null) return { status: "none", started: currentGen, priorOAuth };
+    const parsed = parsePending(raw);
+    if (!parsed) {
+      await unlinkPendingBestEffort();
+      return { status: "none", started: currentGen, priorOAuth };
+    }
+    if (store && isConsumedForCurrentSession(parsed, currentGen, priorOAuth)) {
+      await unlinkPendingBestEffort();
+      return { status: "consumed", pending: parsed, credentials: store.credentials };
+    }
+    if (!matchesCurrentIdentity(parsed)) {
+      await unlinkPendingBestEffort();
+      return { status: "config_mismatch", pending: parsed };
+    }
+    if (!isPendingCurrent(parsed, currentGen, priorOAuth?.login_id)) {
+      await unlinkPendingBestEffort();
+      return { status: "stale", pending: parsed };
+    }
+    return await evaluateClaimedOrUnclaimed(parsed, currentGen, priorOAuth, clock);
+  });
+}
+
+/** Synchronous deadline recheck invoked immediately before `fs.rename` commits credentials. */
+export function assertPendingCommitWindow(
+  expected: PendingDeviceLogin,
+  now?: number | (() => number),
+): void {
+  if (readClock(now)() >= deadlineOf(expected)) throw ErrLoginChanged();
+}
+
+/** Called ONLY inside `updateStore`'s `credentials.lock` before credential commit. */
+export async function ownsPendingClaimUnlocked(
+  expected: PendingDeviceLogin,
+  now?: number | (() => number),
+): Promise<boolean> {
+  const clock = readClock(now);
+  const current = await readPendingUnlocked();
+  if (current === null || !matchesClaimedRecord(current, expected)) return false;
+  return clock() < deadlineOf(expected);
+}
+
+/** Called ONLY inside `updateStore`'s `credentials.lock` after `fs.rename` commits credentials. */
+export async function unlinkPendingIfClaimedUnlocked(expected: PendingDeviceLogin): Promise<void> {
+  const current = await readPendingUnlocked();
+  if (current !== null && matchesClaimedRecord(current, expected)) {
+    await fs.rm(pendingPath(), { force: true });
+  }
+}
+
+/** Release claim lease only strictly before `expiresAt` and `commitDeadline`; retire at or after either. */
+export async function releasePendingClaim(
+  expected: PendingDeviceLogin,
+  now?: number | (() => number),
+): Promise<void> {
+  const clock = readClock(now);
+  await withCredentialStoreLock(async () => {
+    const current = await readPendingUnlocked();
+    if (current === null || !matchesClaimedRecord(current, expected)) return;
+    const currentNow = clock();
+    if (currentNow >= expected.expiresAt || currentNow >= deadlineOf(expected)) {
+      await fs.rm(pendingPath(), { force: true });
+      return;
+    }
+    const { claimedBy: _droppedOwner, commitDeadline: _droppedDeadline, ...released } = current;
+    await writeRecordAtomic(pendingPath(), JSON.stringify({ ...released, pollIdle: true }));
+  });
+}
+
+/** Records, before a poll is sent and after a reply that proves the code unredeemed, whether one is in flight. */
+export async function markPollIdle(expected: PendingDeviceLogin, idle: boolean): Promise<void> {
+  await withCredentialStoreLock(async () => {
+    const current = await readPendingUnlocked();
+    if (current === null || !matchesClaimedRecord(current, expected)) throw ErrLoginChanged();
+    await writeRecordAtomic(pendingPath(), JSON.stringify({ ...current, pollIdle: idle }));
+  });
+}
+
+/** Remove the pending handoff file under the store lock only if still held by `expected.claimedBy`. */
+export async function clearPendingDeviceLogin(expected: PendingDeviceLogin): Promise<void> {
+  await withCredentialStoreLock(async () => {
+    await unlinkPendingIfClaimedUnlocked(expected);
+  });
 }

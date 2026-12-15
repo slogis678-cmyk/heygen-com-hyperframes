@@ -7,11 +7,34 @@ import { credentialPath } from "../../auth/paths.js";
 import { readStore, storeGeneration, updateStore } from "../../auth/store.js";
 import { CliRuntimeError } from "../../utils/commandResult.js";
 
+const revokeHook = vi.hoisted(() => ({
+  whileRevoking: undefined as ((token: string) => Promise<void>) | undefined,
+  tokens: [] as string[],
+  passThrough: false,
+}));
+vi.mock("../../auth/index.js", async (orig) => {
+  const actual = await orig<typeof import("../../auth/index.js")>();
+  return {
+    ...actual,
+    revokeTokens: async (token: string, opts?: Parameters<typeof actual.revokeTokens>[1]) => {
+      revokeHook.tokens.push(token);
+      if (revokeHook.passThrough) {
+        return await actual.revokeTokens(token, opts);
+      }
+      await revokeHook.whileRevoking?.(token);
+    },
+  };
+});
+
 let envFixture: EnvFixture;
 
 beforeEach(async () => {
   envFixture = await setupTempAuthEnv("hf-logout-");
+  revokeHook.whileRevoking = undefined;
+  revokeHook.tokens = [];
+  revokeHook.passThrough = false;
   vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
 afterEach(async () => {
@@ -71,18 +94,138 @@ it("advances the store generation on full logout even when already absent", asyn
   ).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
 });
 
-it("keeps a replacement sign-in that landed while logout was revoking", async () => {
-  vi.spyOn(console, "error").mockImplementation(() => {});
-  await writeStore({ oauth: { access_token: "old-at", refresh_token: "old-rt" } });
-  const oauthMod = await import("../../auth/oauth.js");
-  vi.spyOn(oauthMod, "revokeTokens").mockImplementationOnce(async () => {
-    await writeStore({ oauth: { access_token: "new-at", refresh_token: "new-rt" } });
-  });
+it("keeps a newer sign-in that finished while logout was revoking the previous session", async () => {
+  await writeStore({ oauth: { access_token: "old_at", refresh_token: "old_rt" } });
+  let ran = false;
+  revokeHook.whileRevoking = async () => {
+    if (ran) return;
+    ran = true;
+    await updateStore(await storeGeneration(), async () => ({
+      oauth: { access_token: "new_at", refresh_token: "new_rt" },
+    }));
+  };
+
   const cmd = (await import("./logout.js")).default;
   await expect(
     (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({ args: { yes: true } }),
   ).rejects.toThrow(CliRuntimeError);
-  expect((await readStore()).credentials.oauth?.access_token).toBe("new-at");
+
+  expect((await readStore()).credentials.oauth?.access_token).toBe("new_at");
+});
+
+it("still clears the revoked session when a background refresh rotated the same login_id", async () => {
+  await writeStore({
+    oauth: { access_token: "old_at", refresh_token: "old_rt", login_id: "same-login" },
+  });
+  let ran = false;
+  revokeHook.whileRevoking = async () => {
+    if (ran) return;
+    ran = true;
+    await updateStore(await storeGeneration(), async () => ({
+      oauth: { access_token: "refreshed_at", refresh_token: "rotated_rt", login_id: "same-login" },
+    }));
+  };
+
+  const cmd = (await import("./logout.js")).default;
+  await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
+    args: { yes: true },
+  });
+
+  expect((await readStore()).source).toBe("absent");
+});
+
+it("removes the revoked oauth while keeping a new api_key added during full logout", async () => {
+  await writeStore({
+    oauth: { access_token: "old_at", refresh_token: "old_rt", login_id: "same-login" },
+  });
+  let ran = false;
+  revokeHook.whileRevoking = async () => {
+    if (ran) return;
+    ran = true;
+    await updateStore(await storeGeneration(), async (read) => ({
+      ...(await read()).credentials,
+      api_key: "hg_added_during_logout",
+      user: { email: "newkey@example.com" },
+    }));
+  };
+
+  const cmd = (await import("./logout.js")).default;
+  await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
+    args: { yes: true },
+  });
+
+  const { credentials } = await readStore();
+  expect(credentials.oauth).toBeUndefined();
+  expect(credentials.api_key).toBe("hg_added_during_logout");
+  expect(credentials.user?.email).toBe("newkey@example.com");
+});
+
+it("removes a pre-upgrade revoked oauth without login_id while keeping a concurrent api_key", async () => {
+  await writeStore({
+    oauth: { access_token: "legacy_at", refresh_token: "legacy_rt" },
+  });
+  let ran = false;
+  revokeHook.whileRevoking = async () => {
+    if (ran) return;
+    ran = true;
+    await updateStore(await storeGeneration(), async (read) => ({
+      ...(await read()).credentials,
+      api_key: "hg_concurrent_after_legacy",
+    }));
+  };
+
+  const cmd = (await import("./logout.js")).default;
+  await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
+    args: { yes: true },
+  });
+
+  const { credentials } = await readStore();
+  expect(credentials.oauth).toBeUndefined();
+  expect(credentials.api_key).toBe("hg_concurrent_after_legacy");
+});
+
+it("keeps a newer OAuth login during --keep-api-key logout", async () => {
+  await writeStore({
+    api_key: "hg_keep",
+    oauth: { access_token: "old_at", refresh_token: "old_rt" },
+  });
+  let ran = false;
+  revokeHook.whileRevoking = async () => {
+    if (ran) return;
+    ran = true;
+    await updateStore(await storeGeneration(), async () => ({
+      api_key: "hg_keep",
+      oauth: { access_token: "new_at", refresh_token: "new_rt" },
+    }));
+  };
+
+  const cmd = (await import("./logout.js")).default;
+  await expect(
+    (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
+      args: { yes: true, "keep-api-key": true },
+    }),
+  ).rejects.toThrow(CliRuntimeError);
+
+  expect((await readStore()).credentials.oauth?.access_token).toBe("new_at");
+});
+
+it("advances generation on repeat full logout so a pending sign-in holding the old tombstone fails", async () => {
+  await writeStore({ api_key: "hg_first" });
+  const cmd = (await import("./logout.js")).default;
+  await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
+    args: { yes: true },
+  });
+  const afterFirst = await storeGeneration();
+
+  await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
+    args: { yes: true },
+  });
+  const afterSecond = await storeGeneration();
+
+  expect(afterSecond).not.toBe(afterFirst);
+  await expect(
+    updateStore(afterFirst, async () => ({ api_key: "hg_late_sign_in" })),
+  ).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
 });
 
 it("keeps a newer valid login that repaired a corrupt credential file before full logout takes the lock", async () => {
@@ -200,10 +343,7 @@ it("clears a pre-upgrade OAuth record (no login_id) that rotates mid-revoke unde
     { mode: 0o600 },
   );
 
-  const revoked: string[] = [];
-  const oauthMod = await import("../../auth/oauth.js");
-  vi.spyOn(oauthMod, "revokeTokens").mockImplementation(async (token: string) => {
-    revoked.push(token);
+  revokeHook.whileRevoking = async (token: string) => {
     if (token === "legacy_rt_1") {
       await refreshTokens("legacy_rt_1", {
         fetchImpl: (async () =>
@@ -213,17 +353,17 @@ it("clears a pre-upgrade OAuth record (no login_id) that rotates mid-revoke unde
           )) as typeof fetch,
       });
     }
-  });
+  };
 
   const cmd = (await import("./logout.js")).default;
   await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
     args: { yes: true },
   });
   expect(await readStore()).toEqual({ credentials: {}, source: "absent" });
-  expect(revoked).toContain("legacy_rt_1");
-  expect(revoked).toContain("legacy_at_1");
-  expect(revoked).toContain("legacy_rt_2");
-  expect(revoked).toContain("legacy_at_2");
+  expect(revokeHook.tokens).toContain("legacy_rt_1");
+  expect(revokeHook.tokens).toContain("legacy_at_1");
+  expect(revokeHook.tokens).toContain("legacy_rt_2");
+  expect(revokeHook.tokens).toContain("legacy_at_2");
 });
 
 it("clears a pre-upgrade OAuth record (no login_id) that rotates mid-revoke under --keep-api-key and revokes the rotated tokens", async () => {
@@ -242,10 +382,7 @@ it("clears a pre-upgrade OAuth record (no login_id) that rotates mid-revoke unde
     { mode: 0o600 },
   );
 
-  const revoked: string[] = [];
-  const oauthMod = await import("../../auth/oauth.js");
-  vi.spyOn(oauthMod, "revokeTokens").mockImplementation(async (token: string) => {
-    revoked.push(token);
+  revokeHook.whileRevoking = async (token: string) => {
     if (token === "legacy_rt_1") {
       await refreshTokens("legacy_rt_1", {
         fetchImpl: (async () =>
@@ -255,7 +392,7 @@ it("clears a pre-upgrade OAuth record (no login_id) that rotates mid-revoke unde
           )) as typeof fetch,
       });
     }
-  });
+  };
 
   const cmd = (await import("./logout.js")).default;
   await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
@@ -264,8 +401,8 @@ it("clears a pre-upgrade OAuth record (no login_id) that rotates mid-revoke unde
   const after = await readStore();
   expect(after.credentials.oauth).toBeUndefined();
   expect(after.credentials.api_key).toBe("hg_keep_legacy");
-  expect(revoked).toContain("legacy_rt_2");
-  expect(revoked).toContain("legacy_at_2");
+  expect(revokeHook.tokens).toContain("legacy_rt_2");
+  expect(revokeHook.tokens).toContain("legacy_at_2");
 });
 
 it("logout --keep-api-key fences an in-flight OAuth sign-in even when no OAuth is currently stored", async () => {
@@ -309,12 +446,14 @@ it.each([false, true])(
       await storeGeneration(),
     );
     const { clearOAuth } = await import("../../auth/store.js");
-    const oauthMod = await import("../../auth/oauth.js");
     let genAfterOtherLogout = "";
-    vi.spyOn(oauthMod, "revokeTokens").mockImplementationOnce(async () => {
+    let ranOnce = false;
+    revokeHook.whileRevoking = async () => {
+      if (ranOnce) return;
+      ranOnce = true;
       await clearOAuth(credentialPath());
       genAfterOtherLogout = await storeGeneration();
-    });
+    };
 
     const cmd = (await import("./logout.js")).default;
     await expect(
@@ -338,13 +477,15 @@ it.each([false, true])(
       await storeGeneration(),
     );
     const { deleteStore } = await import("../../auth/store.js");
-    const oauthMod = await import("../../auth/oauth.js");
     let genAfterResave = "";
-    vi.spyOn(oauthMod, "revokeTokens").mockImplementationOnce(async () => {
+    let ranOnce = false;
+    revokeHook.whileRevoking = async () => {
+      if (ranOnce) return;
+      ranOnce = true;
       await deleteStore();
       await writeStore({ api_key: "hg_same_key" });
       genAfterResave = await storeGeneration();
-    });
+    };
 
     const cmd = (await import("./logout.js")).default;
     await expect(
@@ -365,12 +506,14 @@ it("does not overwrite a newer tombstone generation when an unrelated full logou
     await storeGeneration(),
   );
   const { deleteStore } = await import("../../auth/store.js");
-  const oauthMod = await import("../../auth/oauth.js");
   let genAfterOtherLogout = "";
-  vi.spyOn(oauthMod, "revokeTokens").mockImplementationOnce(async () => {
+  let ranOnce = false;
+  revokeHook.whileRevoking = async () => {
+    if (ranOnce) return;
+    ranOnce = true;
     await deleteStore();
     genAfterOtherLogout = await storeGeneration();
-  });
+  };
 
   const cmd = (await import("./logout.js")).default;
   await expect(
@@ -433,15 +576,17 @@ it("preserves a newly saved same-value API key in a mixed OAuth+API-key store du
     await storeGeneration(),
   );
 
-  const oauthMod = await import("../../auth/oauth.js");
-  vi.spyOn(oauthMod, "revokeTokens").mockImplementationOnce(async () => {
+  let ranOnce = false;
+  revokeHook.whileRevoking = async () => {
+    if (ranOnce) return;
+    ranOnce = true;
     // Re-save the exact same API-key text with a new api_key_id while OAuth stays attached.
     await updateStore(await storeGeneration(), async (read) => ({
       ...(await read()).credentials,
       api_key: "hg_same_mixed",
       api_key_id: "key-id-2",
     }));
-  });
+  };
 
   const cmd = (await import("./logout.js")).default;
   await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
@@ -459,12 +604,15 @@ it("preserves a newly saved same-value API key in a mixed OAuth+API-key store du
     { email: "u@example.com" },
     await storeGeneration(),
   );
-  vi.spyOn(oauthMod, "revokeTokens").mockImplementationOnce(async () => {
+  ranOnce = false;
+  revokeHook.whileRevoking = async () => {
+    if (ranOnce) return;
+    ranOnce = true;
     await updateStore(await storeGeneration(), async (read) => ({
       ...(await read()).credentials,
       api_key: "hg_legacy_same",
     }));
-  });
+  };
   const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
   await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
     args: { yes: true },
@@ -482,7 +630,10 @@ it("preserves a newly saved same-value API key in a mixed OAuth+API-key store du
     { email: "u@example.com" },
     await storeGeneration(),
   );
-  vi.spyOn(oauthMod, "revokeTokens").mockImplementationOnce(async () => {
+  ranOnce = false;
+  revokeHook.whileRevoking = async () => {
+    if (ranOnce) return;
+    ranOnce = true;
     await updateStore(await storeGeneration(), async (read) => {
       const cur = (await read()).credentials;
       return {
@@ -490,7 +641,7 @@ it("preserves a newly saved same-value API key in a mixed OAuth+API-key store du
         oauth: { ...cur.oauth!, access_token: "at_3_rotated", refresh_token: "rt_3_rotated" },
       };
     });
-  });
+  };
   await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
     args: { yes: true },
   });
@@ -504,18 +655,13 @@ it("does not double-revoke tokens when no rotation occurred during logout", asyn
     { email: "u@example.com" },
     await storeGeneration(),
   );
-  const revoked: string[] = [];
-  const oauthMod = await import("../../auth/oauth.js");
-  vi.spyOn(oauthMod, "revokeTokens").mockImplementation(async (token: string) => {
-    revoked.push(token);
-  });
 
   const cmd = (await import("./logout.js")).default;
   await (cmd.run as (ctx: { args: Record<string, unknown> }) => Promise<void>)({
     args: { yes: true },
   });
   expect(await readStore()).toEqual({ credentials: {}, source: "absent" });
-  expect(revoked).toEqual(["rt_static", "at_static"]);
+  expect(revokeHook.tokens).toEqual(["rt_static", "at_static"]);
 });
 
 it.each([false, true])(
@@ -535,12 +681,6 @@ it.each([false, true])(
       }),
       { mode: 0o600 },
     );
-
-    const revoked: string[] = [];
-    const oauthMod = await import("../../auth/oauth.js");
-    vi.spyOn(oauthMod, "revokeTokens").mockImplementation(async (token: string) => {
-      revoked.push(token);
-    });
 
     // Hold the store lock while logout enters pinOAuthLoginId and install a newer login before releasing.
     let lockHeld!: () => void;
@@ -591,7 +731,7 @@ it.each([false, true])(
     } finally {
       openSpy.mockRestore();
     }
-    expect(revoked).toEqual([]);
+    expect(revokeHook.tokens).toEqual([]);
     expect((await readStore()).credentials.oauth?.access_token).toBe("newer_at");
   },
 );
@@ -732,6 +872,7 @@ it("refuses to clear a newer API key written after a partial logout while pinOAu
 
 it("validates captured OAuth client_id and token_endpoint before sending post-clear rotated token revocations", async () => {
   process.env["HYPERFRAMES_OAUTH_CLIENT_ID"] = "hf-test-client";
+  revokeHook.passThrough = true;
   await persistVerifiedOAuthSession(
     { access_token: "at_1", refresh_token: "rt_1" },
     { email: "u@example.com" },

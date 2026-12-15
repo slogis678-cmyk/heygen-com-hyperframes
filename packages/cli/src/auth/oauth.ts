@@ -47,7 +47,7 @@ import { scrubCredentials } from "./scrub.js";
 import { ACCOUNT_REQUEST_TIMEOUT_MS, AuthClient, type UserInfo } from "./client.js";
 import { userDisplayName, withUserInfo } from "./user.js";
 import { credentialPath } from "./paths.js";
-import { explainNetworkFailure } from "../utils/networkFailure.js";
+import { explainNetworkFailure, provedNotSent } from "../utils/networkFailure.js";
 import {
   isHeaderSafe,
   logoutEpochOf,
@@ -136,6 +136,8 @@ export interface DeviceAuthorizationFlowOptions {
   requestTimeoutMs?: number;
   /** Present the user code and verification URI without exposing device_code. */
   onChallenge?: (challenge: DeviceAuthorizationChallenge) => void | Promise<void>;
+  beforePoll?: () => Promise<void>;
+  afterUnredeemedPoll?: () => Promise<void>;
 }
 
 /**
@@ -347,13 +349,17 @@ export async function pollIssuedDeviceAuthorization(
   opts: DeviceAuthorizationFlowOptions = {},
 ): Promise<OAuthTokens> {
   const runtime = deviceFlowRuntime(opts);
-  return await pollDeviceToken(runtime, {
-    deviceCode: issued.deviceCode,
-    userCode: issued.userCode,
-    verificationUri: issued.verificationUri,
-    expiresIn: Math.max(0, Math.floor((issued.expiresAt - runtime.now()) / 1000)),
-    interval: issued.interval,
-  });
+  return await pollDeviceToken(
+    runtime,
+    {
+      deviceCode: issued.deviceCode,
+      userCode: issued.userCode,
+      verificationUri: issued.verificationUri,
+      expiresIn: Math.max(0, Math.ceil((issued.expiresAt - runtime.now()) / 1000)),
+      interval: issued.interval,
+    },
+    issued.expiresAt,
+  );
 }
 
 function deviceFlowRuntime(opts: DeviceAuthorizationFlowOptions): DeviceFlowRuntime {
@@ -364,10 +370,14 @@ function deviceFlowRuntime(opts: DeviceAuthorizationFlowOptions): DeviceFlowRunt
       opts.sleepImpl ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms))),
     now: opts.now ?? Date.now,
     requestTimeoutMs: opts.requestTimeoutMs ?? DEVICE_REQUEST_TIMEOUT_MS,
+    beforePoll: opts.beforePoll,
+    afterUnredeemedPoll: opts.afterUnredeemedPoll,
   };
 }
 
 interface DeviceFlowRuntime {
+  beforePoll?: () => Promise<void>;
+  afterUnredeemedPoll?: () => Promise<void>;
   clientId: string;
   fetchImpl: typeof fetch;
   sleepImpl: (ms: number) => Promise<void>;
@@ -403,15 +413,19 @@ async function requestDeviceAuthorization(
 async function pollDeviceToken(
   runtime: DeviceFlowRuntime,
   issuance: ParsedDeviceAuthorization,
+  explicitDeadline?: number,
 ): Promise<OAuthTokens> {
-  const deadline = runtime.now() + Math.min(issuance.expiresIn, MAX_DEVICE_FLOW_SECONDS) * 1000;
+  const deadline =
+    explicitDeadline ??
+    runtime.now() + Math.min(issuance.expiresIn, MAX_DEVICE_FLOW_SECONDS) * 1000;
   let intervalSeconds = issuance.interval;
   while (runtime.now() < deadline) {
     const remainingMs = deadline - runtime.now();
     if (remainingMs <= 0) break;
     await runtime.sleepImpl(Math.min(intervalSeconds * 1000, remainingMs));
+    if (runtime.now() >= deadline) break;
 
-    const result = await requestDeviceToken(runtime, issuance.deviceCode);
+    const result = await recordedPoll(runtime, issuance.deviceCode, deadline);
     if (result.tokens) return result.tokens;
     if (result.slowDown) {
       intervalSeconds = Math.min(
@@ -420,7 +434,16 @@ async function pollDeviceToken(
       );
     }
   }
-  throw ErrDeviceAuthFailed("the code expired");
+  throw ErrDeviceAuthFailed("the code expired", { pollOutcome: "expired" });
+}
+
+async function recordedPoll(runtime: DeviceFlowRuntime, deviceCode: string, deadline: number) {
+  await runtime.beforePoll?.();
+  if (runtime.now() >= deadline)
+    throw ErrDeviceAuthFailed("the code expired", { pollOutcome: "expired" });
+  const result = await requestDeviceToken(runtime, deviceCode);
+  if (!result.tokens) await runtime.afterUnredeemedPoll?.();
+  return result;
 }
 
 async function requestDeviceToken(
@@ -442,9 +465,12 @@ async function requestDeviceToken(
           device_code: deviceCode,
           client_id: runtime.clientId,
         }).toString(),
+        redirect: "manual",
         signal,
       });
-      return await evaluateDevicePollResponse(response, runtime.now());
+      const result = await evaluateDevicePollResponse(response, runtime.now());
+      if (!result.tokens) signal.throwIfAborted();
+      return result;
     },
   );
 }
@@ -459,26 +485,44 @@ async function evaluateDevicePollResponse(
   response: Response,
   nowMs: number,
 ): Promise<DevicePollResult> {
-  if (response.ok) {
-    return { tokens: parseTokenResponse(await readJsonOrDeviceError(response)) };
+  if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+    throw ErrDeviceAuthFailed("authorization server redirected the request", {
+      pollOutcome: "unknown",
+    });
   }
+  if (response.ok) return { tokens: await readPollTokens(response) };
+  return answerWithoutTokens(await readDeviceOAuthError(response), response, nowMs);
+}
 
-  const error = await readDeviceOAuthError(response);
-  switch (error) {
-    case "authorization_pending":
-      return {};
-    case "slow_down":
-      return { slowDown: true, retryAfterSeconds: retryAfterSeconds(response, nowMs) };
-    case "access_denied":
-      throw ErrDeviceAuthFailed("access was denied");
-    case "expired_token":
-      throw ErrDeviceAuthFailed("the code expired");
-    default:
-      if (response.status === 429) {
-        return { slowDown: true, retryAfterSeconds: retryAfterSeconds(response, nowMs) };
-      }
-      throw ErrDeviceAuthFailed(`authorization server returned HTTP ${response.status}`);
+async function readPollTokens(response: Response): Promise<OAuthTokens> {
+  try {
+    return parseTokenResponse(await readJsonOrDeviceError(response));
+  } catch {
+    throw ErrDeviceAuthFailed("the authorization server's reply could not be read", {
+      pollOutcome: "unknown",
+    });
   }
+}
+
+function answerWithoutTokens(
+  error: string | undefined,
+  response: Response,
+  nowMs: number,
+): DevicePollResult {
+  if (error === "access_denied") {
+    throw ErrDeviceAuthFailed("access was denied", { pollOutcome: "denied" });
+  }
+  if (error === "expired_token") {
+    throw ErrDeviceAuthFailed("the code expired", { pollOutcome: "expired" });
+  }
+  // RFC 8628 sends these as HTTP 400; a 429 counts only when its body says slow_down.
+  if (error === "authorization_pending" && response.status === 400) return {};
+  if (error === "slow_down" && (response.status === 400 || response.status === 429)) {
+    return { slowDown: true, retryAfterSeconds: retryAfterSeconds(response, nowMs) };
+  }
+  throw ErrDeviceAuthFailed(`authorization server returned HTTP ${response.status}`, {
+    pollOutcome: "unknown",
+  });
 }
 
 async function withDeviceRequestTimeout<T>(
@@ -492,10 +536,17 @@ async function withDeviceRequestTimeout<T>(
     return await operation(controller.signal);
   } catch (err) {
     if (controller.signal.aborted) {
-      throw ErrDeviceAuthFailed("authorization server request timed out");
+      throw ErrDeviceAuthFailed("authorization server request timed out", {
+        pollOutcome: "timeout_unknown",
+      });
     }
     if (isAuthError(err)) throw err;
-    throw ErrDeviceAuthFailed(networkError);
+    if (err instanceof Error && err.name === "AbortError") {
+      throw ErrDeviceAuthFailed("sign-in was cancelled", { pollOutcome: "aborted" });
+    }
+    throw ErrDeviceAuthFailed(networkError, {
+      pollOutcome: provedNotSent(err) ? "transient" : "unknown",
+    });
   } finally {
     clearTimeout(timer);
   }
@@ -919,11 +970,28 @@ export async function persistVerifiedOAuthSession(
   tokens: OAuthTokens,
   user: StoredUserInfo,
   expected?: string,
-  opts: { signal?: AbortSignal; priorOAuth?: OAuthTokens } = {},
+  opts: {
+    signal?: AbortSignal;
+    priorOAuth?: OAuthTokens;
+    loginId?: string;
+    verifyOwnership?: () => Promise<boolean>;
+    beforeRename?: () => void;
+    afterCommit?: () => Promise<void>;
+  } = {},
 ): Promise<string> {
-  const loginId = randomUUID();
+  const loginId = opts.loginId ?? randomUUID();
   const fence = oauthSignInFence(expected ?? (await storeGeneration()), opts.priorOAuth);
-  await updateStore(fence, (read) => verifiedSession(tokens, loginId, user, read), undefined, opts);
+  await updateStore(
+    fence,
+    async (read) => {
+      if (opts.verifyOwnership && !(await opts.verifyOwnership())) {
+        throw ErrLoginChanged();
+      }
+      return verifiedSession(tokens, loginId, user, read);
+    },
+    undefined,
+    { signal: opts.signal, beforeRename: opts.beforeRename, afterCommit: opts.afterCommit },
+  );
   return loginId;
 }
 
@@ -1026,7 +1094,7 @@ function isPositiveNumber(value: number | undefined): value is number {
   return value !== undefined && value > 0;
 }
 
-function normalizeSafeVerificationUri(value: string | undefined): string | undefined {
+export function normalizeSafeVerificationUri(value: string | undefined): string | undefined {
   if (!value || !isHeaderSafe(value)) return undefined;
   try {
     const url = new URL(value);

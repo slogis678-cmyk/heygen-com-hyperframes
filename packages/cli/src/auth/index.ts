@@ -12,9 +12,9 @@ export {
   isHeaderSafe,
   pinOAuthLoginId,
   readStoreSnapshot,
-  readStoreSnapshotOrCorrupt,
   sameLogoutEpoch,
   sameOAuthSession,
+  storeGeneration,
   updateStore,
 } from "./store.js";
 export type {
@@ -26,7 +26,7 @@ export type {
   StoredUserInfo,
 } from "./store.js";
 
-export { userDisplayName } from "./user.js";
+export { userDisplayName, withUserInfo } from "./user.js";
 
 export { configDir, credentialPath } from "./paths.js";
 
@@ -49,7 +49,13 @@ export {
 } from "./oauth.js";
 export type { IssuedDeviceAuthorization } from "./oauth.js";
 export {
+  assertPendingCommitWindow,
+  claimPendingDeviceLogin,
   clearPendingDeviceLogin,
-  readPendingDeviceLogin,
+  markPollIdle,
+  ownsPendingClaimUnlocked,
+  releasePendingClaim,
   savePendingDeviceLogin,
+  unlinkPendingIfClaimedUnlocked,
+  type PendingDeviceLogin,
 } from "./devicePending.js";
