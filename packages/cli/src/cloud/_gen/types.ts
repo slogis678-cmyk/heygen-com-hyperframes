@@ -361,6 +361,7 @@ export interface CreateVideoV3Response {
   video_id: string;
   status: string;
   output_format?: VideoOutputFormat;
+  service_tier?: AvatarAPIServiceTier | null;
   resolution?: VideoResolution | null;
   resolution_note?: string | null;
 }
