@@ -41,7 +41,7 @@ const KNOWN_OAUTH_KEYS = new Set([
   "login_id",
 ]);
 /** Keys this CLI version models inside the `user` sub-object. */
-const KNOWN_USER_KEYS = new Set(["email", "first_name", "last_name", "username"]);
+const KNOWN_USER_KEYS = new Set(["email", "first_name", "last_name", "username", "owner"]);
 
 export interface OAuthTokens {
   access_token: string;
@@ -66,11 +66,23 @@ export interface OAuthTokens {
  * (a pre-this-change login) is fully backwards-compatible. Mirrors the
  * `user` block heygen-cli writes — see `internal/auth/user_store.go`.
  */
-export interface StoredUserInfo {
+/** The credential whose sign-in wrote a `user` block; a block without one belongs to nobody. */
+export type ProfileOwner =
+  | { type: "api_key"; api_key_id: string }
+  | { type: "oauth"; login_id: string };
+
+export interface ProfileFields {
   email?: string;
   first_name?: string;
   last_name?: string;
   username?: string;
+}
+
+/** The owner and the fields its sign-in verified; another writer that edits the fields voids it. */
+export type ProfileStamp = ProfileOwner & { verified: ProfileFields };
+
+export interface StoredUserInfo extends ProfileFields {
+  owner?: ProfileStamp;
   /** Unknown/future keys captured for cross-CLI round-trip. */
   [UNKNOWN]?: Record<string, unknown>;
 }
@@ -197,11 +209,16 @@ function generationFromRaw(raw: Buffer | null): string {
 
 const INITIAL_EPOCH = "initial";
 
-export function logoutEpochOf(generation: string): string | null {
+function taggedEpochOf(generation: string): string | null {
   if (generation === "absent") return INITIAL_EPOCH;
   const id = generation.split(":")[0] ?? "";
   const slash = id.indexOf("/");
   return slash > 0 ? id.slice(0, slash) : null;
+}
+
+/** An untagged file's epoch comes from its exact bytes, so restoring identical old-format bytes restores it. */
+export function logoutEpochOf(generation: string): string {
+  return taggedEpochOf(generation) ?? `legacy-${generation.replace(/[:/]/g, "-")}`;
 }
 
 export function sameLogoutEpoch(a: string, b: string): boolean {
@@ -210,10 +227,13 @@ export function sameLogoutEpoch(a: string, b: string): boolean {
   return ea !== null && eb !== null && ea === eb;
 }
 
-function nextGenerationId(currentGen: string, bumpLogoutEpoch: boolean): string {
-  const currentEpoch = logoutEpochOf(currentGen);
-  const epoch = bumpLogoutEpoch || currentEpoch === null ? randomUUID() : currentEpoch;
-  return `${epoch}/${randomUUID()}`;
+function nextGenerationId(currentGen: string, freshEpoch: boolean): string {
+  return `${freshEpoch ? randomUUID() : logoutEpochOf(currentGen)}/${randomUUID()}`;
+}
+
+async function isUntaggedCorrupt(currentGen: string, path: string): Promise<boolean> {
+  if (taggedEpochOf(currentGen) !== null) return false;
+  return (await readStoreSnapshotOrCorrupt(path)).store === null;
 }
 
 export async function storeGeneration(path = credentialPath()): Promise<string> {
@@ -276,7 +296,11 @@ export async function updateStore(
       await verifyFence(fence, currentGen, path);
       const next = await change(() => readStore(path), currentGen);
       if (next === undefined) return currentGen;
-      const newId = nextGenerationId(currentGen, Boolean(opts.bumpLogoutEpoch || next === null));
+      const freshEpoch =
+        opts.bumpLogoutEpoch === true ||
+        next === null ||
+        (await isUntaggedCorrupt(currentGen, path));
+      const newId = nextGenerationId(currentGen, freshEpoch);
       const body = serializeStoreRecord(next, newId);
       const committedGen = generationOf(newId, body);
       await writeRecordAtomic(path, body, opts.signal);
@@ -380,6 +404,13 @@ async function withStoreLock<T>(
   } finally {
     await releaseOwnedLock(lock, mine);
   }
+}
+
+export async function withCredentialStoreLock<T>(
+  task: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return await withStoreLock(credentialPath(), task, signal);
 }
 
 async function ensureReadableLockMode(fh: fs.FileHandle, target: string): Promise<void> {
@@ -836,9 +867,23 @@ function parseUser(raw: unknown): StoredUserInfo {
   const obj = asJsonObject(raw, "user");
   const out: StoredUserInfo = {};
   assignOptionalStrings(out, obj, USER_OPTIONAL);
+  const owner = parseProfileOwner(obj["owner"]);
+  if (owner) out.owner = owner;
   const unknownUser = collectUnknown(obj, KNOWN_USER_KEYS);
   if (unknownUser) out[UNKNOWN] = unknownUser;
   return out;
+}
+
+function parseProfileOwner(raw: unknown): ProfileStamp | undefined {
+  const { type, api_key_id, login_id, verified } = (raw ?? {}) as Record<string, unknown>;
+  const id = type === "api_key" ? api_key_id : login_id;
+  if (typeof id !== "string" || id === "" || !verified || typeof verified !== "object") {
+    return undefined;
+  }
+  const fields: ProfileFields = {};
+  assignOptionalStrings(fields, verified as Record<string, unknown>, USER_OPTIONAL);
+  if (type === "api_key") return { type, api_key_id: id, verified: fields };
+  return type === "oauth" ? { type, login_id: id, verified: fields } : undefined;
 }
 
 /** Narrow `raw` to a plain JSON object or throw a labelled error. */
@@ -962,6 +1007,7 @@ function serializeUser(u: StoredUserInfo): Record<string, unknown> {
   if (u.first_name) user["first_name"] = u.first_name;
   if (u.last_name) user["last_name"] = u.last_name;
   if (u.username) user["username"] = u.username;
+  if (u.owner) user["owner"] = { ...u.owner, verified: { ...u.owner.verified } };
   return user;
 }
 

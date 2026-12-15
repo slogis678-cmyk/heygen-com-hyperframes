@@ -1,9 +1,14 @@
 // The HyperFrames plan and credits the signed-in account holds, and the web pages that change them.
 import { randomUUID } from "node:crypto";
-import { AuthClient } from "../auth/client.js";
-import { persistFreshOAuth, revokeTokens, startAuthorizationCodeFlow } from "../auth/oauth.js";
-import { envCredentialVar, resolveCredential } from "../auth/resolver.js";
-import { storeGeneration } from "../auth/store.js";
+import { AuthClient, buildAuthHeaders } from "../auth/client.js";
+import {
+  persistVerifiedOAuthSession,
+  revokeTokens,
+  startAuthorizationCodeFlow,
+  toStoredUserInfo,
+} from "../auth/oauth.js";
+import { envCredentialVar, resolveCredential, type ResolvedCredential } from "../auth/resolver.js";
+import { readStoreSnapshot } from "../auth/store.js";
 import { refreshIfNeeded, resolveCloudAuthHeaders, resolveCloudBaseUrl } from "../cloud/auth.js";
 import { trackBillingCheckoutReturnRefused } from "../telemetry/events.js";
 import { normalizeSkillSlug } from "../telemetry/skill.js";
@@ -41,18 +46,22 @@ async function authHeadersUnlessStopped(stop?: AbortSignal): Promise<Record<stri
   return headers;
 }
 
-async function getBilling(route: string, stop?: AbortSignal) {
+async function getBilling(route: string, stop?: AbortSignal, credential?: ResolvedCredential) {
+  const headers = credential ? buildAuthHeaders(credential) : await authHeadersUnlessStopped(stop);
   const res = await fetch(`${billingBaseUrl()}/v1/payment/hyperframes/${route}`, {
-    headers: { ...(await authHeadersUnlessStopped(stop)), accept: "application/json" },
+    headers: { ...headers, accept: "application/json" },
     signal: timeoutOrStop(15_000, stop),
   });
   const body: unknown = await res.json().catch(() => null);
   return { res, data: isRecord(body) && isRecord(body.data) ? body.data : body };
 }
 
-export async function readPlan(stop?: AbortSignal): Promise<Plan | null> {
+export async function readPlan(
+  stop?: AbortSignal,
+  credential?: ResolvedCredential,
+): Promise<Plan | null> {
   try {
-    const { res, data } = await getBilling("subscription", stop);
+    const { res, data } = await getBilling("subscription", stop, credential);
     if (!res.ok || !isRecord(data)) return null;
     const usage = isRecord(data.usage) ? data.usage : {};
     // studio-contracts' BillingSubscription: `subscription` is null on Free; an unpaid placeholder still names a plan.
@@ -76,10 +85,11 @@ const PAGES = { plans: plansUrl, credits: creditsUrl, manage: manageUrl };
 
 export const MANAGE_LABEL = "Manage or cancel your plan:";
 
-async function signedInSpace(): Promise<string | undefined> {
+async function signedInSpace(credential?: ResolvedCredential): Promise<string | undefined> {
   try {
+    const headers = credential ? buildAuthHeaders(credential) : await resolveCloudAuthHeaders();
     const res = await fetch(`${billingBaseUrl()}/v1/pacific/account.get`, {
-      headers: { ...(await resolveCloudAuthHeaders()), accept: "application/json" },
+      headers: { ...headers, accept: "application/json" },
       signal: AbortSignal.timeout(5_000),
     });
     const body: unknown = await res.json().catch(() => null);
@@ -100,18 +110,25 @@ export async function signInToOwnSpace(
 ): Promise<boolean> {
   const credential = await refreshIfNeeded(await resolveCredential());
   if (credential.type !== "oauth" || envCredentialVar(credential.source)) return false;
-  const started = credential.storeGeneration ?? (await storeGeneration());
+  const snapshot = await readStoreSnapshot();
+  const started = credential.storeGeneration ?? snapshot.generation;
+  const priorOAuth = snapshot.generation === started ? snapshot.store.credentials.oauth : undefined;
   const { username } = await new AuthClient().getCurrentUser(credential);
   if (!username) return false;
-  const { tokens } = await startAuthorizationCodeFlow({
+  const { tokens, user } = await startAuthorizationCodeFlow({
     workspaceHint: username,
+    sameAccountAs: username,
     timeoutMs,
     signal: stop,
     persist: false,
   });
   try {
     stop.throwIfAborted();
-    await persistFreshOAuth(tokens, started, { signal: stop, onAccepted: switching });
+    await persistVerifiedOAuthSession(tokens, toStoredUserInfo(user), started, {
+      signal: stop,
+      onAccepted: switching,
+      ...(priorOAuth ? { priorOAuth } : {}),
+    });
   } catch (err) {
     saveFailed?.();
     await revokeTokens(tokens.access_token, { token_type_hint: "access_token" });
@@ -141,6 +158,7 @@ export async function pageUrl(
     rs?: string;
     skill?: string;
     base?: string;
+    credential?: ResolvedCredential;
   } = {},
 ): Promise<string> {
   const url = new URL(fields.base ?? PAGES[kind]());
@@ -153,7 +171,7 @@ export async function pageUrl(
   if (fields.feature) url.searchParams.set("feature", fields.feature);
   if (fields.rs) url.searchParams.set("rs", fields.rs);
   if (kind === "credits" && !fields.base) url.hash = "packs";
-  const space = await signedInSpace();
+  const space = await signedInSpace(fields.credential);
   if (space) url.searchParams.set("workspace_hint", space);
   return url.toString();
 }

@@ -4,12 +4,7 @@ import { join } from "node:path";
 import { apiBaseUrl } from "./client.js";
 import { refreshTokens } from "./oauth.js";
 import { AuthError, isAuthError } from "./errors.js";
-import {
-  afterRefreshFailure,
-  resolveCredential,
-  tryResolveCredential,
-  type ResolvedCredential,
-} from "./resolver.js";
+import { afterRefreshFailure, tryResolveCredential, type ResolvedCredential } from "./resolver.js";
 import { updateStore } from "./store.js";
 
 // Avatar helpers can poll for five minutes after submitting paid work.
@@ -34,9 +29,42 @@ export async function withMediaAuthEnvironment<T>(run: (env: NodeJS.ProcessEnv) 
     (credential.refreshable || expiresDuringHelper)
   ) {
     const refreshToken = credential.refresh_token;
-    credential = await refreshTokens(refreshToken).then(
-      () => resolveCredential(),
-      (error: unknown) => afterRefreshFailure(error, refreshToken),
+    const prior = credential;
+    let nextGeneration = prior.storeGeneration;
+    const refreshed = prior.storeGeneration
+      ? refreshTokens(refreshToken, {
+          expectedGeneration: prior.storeGeneration,
+          expectedAccessToken: prior.access_token,
+          expectedLoginId: prior.loginId,
+          onPersisted: (gen) => {
+            nextGeneration = gen;
+          },
+        })
+      : refreshTokens(refreshToken);
+    credential = await refreshed.then(
+      (fresh) => {
+        const expiresAt = fresh.expires_at ? new Date(fresh.expires_at) : undefined;
+        return {
+          ...prior,
+          access_token: fresh.access_token,
+          refreshable: false,
+          expires_at: expiresAt && !Number.isNaN(expiresAt.getTime()) ? expiresAt : undefined,
+          ...(fresh.refresh_token ? { refresh_token: fresh.refresh_token } : {}),
+          ...(fresh.login_id ? { loginId: fresh.login_id } : {}),
+          ...(nextGeneration ? { storeGeneration: nextGeneration } : {}),
+        };
+      },
+      (error: unknown) =>
+        afterRefreshFailure(
+          error,
+          {
+            accessToken: prior.access_token,
+            refreshToken,
+            loginId: prior.loginId,
+            storeGeneration: prior.storeGeneration,
+          },
+          { envFallback: true },
+        ),
     );
   }
 

@@ -7,6 +7,7 @@ import { ACCOUNT_REQUEST_TIMEOUT_MS } from "./client.js";
 import { isAuthError } from "./errors.js";
 import { startLoopback } from "./loopback.js";
 import {
+  _chooseRefreshForTests,
   parseTokenResponse,
   persistFreshOAuth,
   persistVerifiedOAuthSession,
@@ -16,8 +17,15 @@ import {
   startAuthorizationCodeFlow,
   startDeviceAuthorizationFlow,
 } from "./oauth.js";
-import { readStore, storeGeneration, type Credentials } from "./store.js";
-import { writeStore as writeUnboundStore } from "./_test-utils.js";
+import {
+  deleteStore,
+  readStore,
+  storeGeneration,
+  updateStore,
+  type Credentials,
+  type OAuthTokens,
+} from "./store.js";
+import { ownedProfile, writeStore as writeUnboundStore } from "./_test-utils.js";
 
 // Mock the interactive bits so startAuthorizationCodeFlow runs headless.
 vi.mock("./loopback.js", () => ({
@@ -70,8 +78,12 @@ function queuedFetch(
   }) as typeof fetch;
 }
 
+/** A sign-in that replaces whatever is stored; the account prompt has its own tests. */
 async function loginWithTokens(body: Record<string, unknown>) {
-  await startAuthorizationCodeFlow({ fetchImpl: tokenFetch(body) });
+  await startAuthorizationCodeFlow({
+    fetchImpl: tokenFetch(body),
+    confirmAccountSwitch: async () => true,
+  });
   return (await readStore()).credentials;
 }
 
@@ -255,6 +267,34 @@ describe("auth/oauth", () => {
       timeout.mockRestore();
     });
 
+    it("keeps the sign-in's login_id through a refresh, and a new sign-in gets a new one", async () => {
+      process.env["HEYGEN_API_URL"] = "https://api.test.example";
+      const first = await persistVerifiedOAuthSession(
+        { access_token: "old_at", refresh_token: "old_rt" },
+        { email: "a@example.com" },
+        await storeGeneration(),
+      );
+      const fetchImpl = (async () =>
+        new Response(JSON.stringify({ access_token: "new_at", refresh_token: "new_rt" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch;
+
+      await refreshTokens("old_rt", { fetchImpl });
+      expect((await readStore()).credentials.oauth).toMatchObject({
+        access_token: "new_at",
+        login_id: first,
+      });
+
+      const second = await persistVerifiedOAuthSession(
+        { access_token: "other_at" },
+        { email: "a@example.com" },
+        await storeGeneration(),
+      );
+      expect(second).not.toBe(first);
+      expect((await readStore()).credentials.oauth?.login_id).toBe(second);
+    });
+
     it("preserves the prior refresh_token when the server omits it (no rotation)", async () => {
       await writeStore({
         oauth: {
@@ -269,6 +309,521 @@ describe("auth/oauth", () => {
       expect(credentials.oauth?.access_token).toBe("new_at");
       // Critical: refresh_token MUST survive a no-rotation refresh.
       expect(credentials.oauth?.refresh_token).toBe("keep_me_rt");
+    });
+
+    // fails without the fix: the new access token was saved with the old one's past expiry.
+    describe("a credentials file from before logout epochs", () => {
+      const legacyProfile = ownedProfile(
+        { email: "me@example.com" },
+        { type: "api_key", api_key_id: "k1" },
+      );
+      const writeLegacyFile = async () => {
+        const { credentialPath } = await import("./paths.js");
+        await fs.writeFile(
+          credentialPath(),
+          JSON.stringify({
+            api_key: "hg_old",
+            api_key_id: "k1",
+            oauth: { access_token: "legacy_at", refresh_token: "legacy_rt", ...oauthIdentity() },
+            user: legacyProfile,
+          }),
+          { mode: 0o600 },
+        );
+      };
+      const tokenFetchAfter = (during: () => Promise<unknown>, calls: string[] = []) =>
+        (async () => {
+          calls.push("token");
+          await during();
+          return Response.json({
+            access_token: "new_at",
+            refresh_token: "new_rt",
+            expires_in: 3600,
+          });
+        }) as unknown as typeof fetch;
+
+      // fails without the fix: the API-key save gave the file its first epoch and the rotated tokens were thrown away.
+      it("keeps the rotated tokens when an unrelated first write lands during the exchange", async () => {
+        await writeLegacyFile();
+        const keySave = async () =>
+          updateStore(await storeGeneration(), async (read) => ({
+            ...(await read()).credentials,
+            api_key: "hg_new",
+          }));
+        await refreshTokens("legacy_rt", {
+          expectedGeneration: await storeGeneration(),
+          expectedAccessToken: "legacy_at",
+          fetchImpl: tokenFetchAfter(keySave),
+        });
+        const { credentials } = await readStore();
+        expect(credentials.oauth).toMatchObject({
+          access_token: "new_at",
+          refresh_token: "new_rt",
+        });
+        expect(credentials.api_key).toBe("hg_new");
+        expect(credentials.user).toEqual(legacyProfile);
+      });
+
+      it("still refuses the rotated tokens when a logout lands during the exchange", async () => {
+        await writeLegacyFile();
+        await expect(
+          refreshTokens("legacy_rt", {
+            expectedGeneration: await storeGeneration(),
+            expectedAccessToken: "legacy_at",
+            fetchImpl: tokenFetchAfter(() => deleteStore()),
+          }),
+        ).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+        expect((await readStore()).credentials.oauth).toBeUndefined();
+      });
+
+      // fails without the fix: the second caller met the file's first new-format write and got LOGIN_CHANGED.
+      it("lets a caller that read the old file join the exchange after an unrelated write", async () => {
+        await writeLegacyFile();
+        const calls: string[] = [];
+        const gen = await storeGeneration();
+        const call = () =>
+          refreshTokens("legacy_rt", {
+            expectedGeneration: gen,
+            expectedAccessToken: "legacy_at",
+            fetchImpl,
+          });
+        let late!: Promise<OAuthTokens>;
+        const fetchImpl = tokenFetchAfter(async () => {
+          await updateStore(await storeGeneration(), async (read) => ({
+            ...(await read()).credentials,
+            api_key: "hg_new",
+          }));
+          late = call();
+        }, calls);
+        const first = await call();
+        expect((await late).access_token).toBe("new_at");
+        expect(first.access_token).toBe("new_at");
+        expect(calls).toEqual(["token"]);
+      });
+
+      it("lets two callers that read the same old file share one exchange", async () => {
+        await writeLegacyFile();
+        const calls: string[] = [];
+        const gen = await storeGeneration();
+        const fetchImpl = tokenFetchAfter(async () => {}, calls);
+        const [a, b] = await Promise.all([
+          refreshTokens("legacy_rt", {
+            expectedGeneration: gen,
+            expectedAccessToken: "legacy_at",
+            fetchImpl,
+          }),
+          refreshTokens("legacy_rt", {
+            expectedGeneration: gen,
+            expectedAccessToken: "legacy_at",
+            fetchImpl,
+          }),
+        ]);
+        expect(calls).toEqual(["token"]);
+        expect(a?.access_token).toBe("new_at");
+        expect(b?.access_token).toBe("new_at");
+        expect((await readStore()).credentials.user).toEqual(legacyProfile);
+      });
+    });
+
+    describe("a credentials read that finishes after a refresh committed", () => {
+      const seed = { access_token: "at0", refresh_token: "rt0", login_id: "login-1" };
+      const exchange = (calls: string[], replies: Array<Record<string, unknown>>) =>
+        (async () => {
+          calls.push("token");
+          return Response.json(replies.shift() ?? { error: "unexpected" });
+        }) as unknown as typeof fetch;
+      /** Holds the next credentials read after it has read the file, as a read racing a commit would. */
+      const holdNextRead = () => {
+        const real = fs.readFile.bind(fs) as (...a: unknown[]) => Promise<Buffer>;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const spy = vi.spyOn(fs, "readFile").mockImplementationOnce((async (...args: unknown[]) => {
+          const bytes = await real(...args);
+          await gate;
+          return bytes;
+        }) as typeof fs.readFile);
+        return () => {
+          release();
+          spy.mockRestore();
+        };
+      };
+      const lateAndFirst = async (fetchImpl: typeof fetch, between: () => Promise<unknown>) => {
+        await writeStore({ oauth: seed });
+        const started = await storeGeneration();
+        const opts = { expectedGeneration: started, expectedAccessToken: "at0", fetchImpl };
+        const release = holdNextRead();
+        const late = refreshTokens("rt0", opts);
+        const first = await refreshTokens("rt0", opts);
+        await between();
+        release();
+        return { first, late };
+      };
+
+      // fails without the fix: the late read missed the finished refresh and sent the old token again.
+      it("hands the late caller the committed tokens with one request", async () => {
+        const calls: string[] = [];
+        const fetchImpl = exchange(calls, [{ access_token: "at1", refresh_token: "rt1" }]);
+        const { first, late } = await lateAndFirst(fetchImpl, async () => {});
+        expect((await late).access_token).toBe("at1");
+        expect(first.access_token).toBe("at1");
+        expect(calls).toEqual(["token"]);
+      });
+
+      it.each([
+        ["a logout", () => deleteStore()],
+        [
+          "another sign-in",
+          async () =>
+            updateStore(await storeGeneration(), async () => ({
+              oauth: { ...oauthIdentity(), access_token: "other", login_id: "login-2" },
+            })),
+        ],
+        [
+          "a save that keeps the access token with another refresh token",
+          async () =>
+            updateStore(await storeGeneration(), async (read) => {
+              const { oauth } = (await read()).credentials;
+              return { oauth: { ...oauth!, refresh_token: "rt-other" } };
+            }),
+        ],
+        [
+          "a save that keeps the access token with another expiry",
+          async () =>
+            updateStore(await storeGeneration(), async (read) => {
+              const { oauth } = (await read()).credentials;
+              return { oauth: { ...oauth!, expires_at: "2099-01-01T00:00:00Z" } };
+            }),
+        ],
+      ])("refuses the late caller after %s, with no second request", async (_label, between) => {
+        const calls: string[] = [];
+        const fetchImpl = exchange(calls, [{ access_token: "at1", refresh_token: "rt1" }]);
+        const { late } = await lateAndFirst(fetchImpl, async () => between());
+        await expect(late).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+        expect(calls).toEqual(["token"]);
+      });
+
+      it("refuses a read of the first grant after two later refreshes, never sending it", async () => {
+        const calls: string[] = [];
+        const fetchImpl = exchange(calls, [
+          { access_token: "at1", refresh_token: "rt1" },
+          { access_token: "at2", refresh_token: "rt2" },
+        ]);
+        const { late } = await lateAndFirst(fetchImpl, () =>
+          refreshTokens("rt1", { expectedAccessToken: "at1", fetchImpl }),
+        );
+        await expect(late).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+        expect(calls).toEqual(["token", "token"]);
+        expect((await readStore()).credentials.oauth?.access_token).toBe("at2");
+      });
+
+      // fails without the fix: the second caller to take the lock started its own exchange.
+      it("shares one request between two callers that both found nothing running", async () => {
+        await writeStore({ oauth: seed });
+        const calls: string[] = [];
+        let answer!: () => void;
+        const answered = new Promise<void>((resolve) => {
+          answer = resolve;
+        });
+        const fetchImpl = (async () => {
+          calls.push("token");
+          await answered;
+          return Response.json({ access_token: "at1", refresh_token: "rt1" });
+        }) as unknown as typeof fetch;
+        const opts = { expectedAccessToken: "at0", fetchImpl };
+        const [a, b] = await Promise.all([
+          _chooseRefreshForTests("rt0", opts),
+          _chooseRefreshForTests("rt0", opts),
+        ]);
+        answer();
+        expect(a.result).toBe(b.result);
+        expect((await a.result).tokens.access_token).toBe("at1");
+        expect(calls).toEqual(["token"]);
+      });
+    });
+
+    it("saves no expiry for a refreshed token whose reply gives none, keeping the refresh token and scope", async () => {
+      await writeStore({
+        oauth: {
+          access_token: "old_at",
+          refresh_token: "keep_me_rt",
+          expires_at: "2026-01-01T00:00:00Z",
+          scope: "openid",
+        },
+      });
+      const fresh = await refreshTokens("keep_me_rt", {
+        fetchImpl: tokenFetch({ access_token: "new_at" }),
+      });
+      const { oauth } = (await readStore()).credentials;
+      expect(oauth).toMatchObject({ access_token: "new_at", refresh_token: "keep_me_rt" });
+      expect(oauth?.scope).toBe("openid");
+      expect(oauth?.expires_at).toBeUndefined();
+      expect(fresh?.expires_at).toBeUndefined();
+    });
+
+    it("does not overwrite a concurrent refresh of the same non-rotating refresh token", async () => {
+      await writeStore({
+        oauth: {
+          access_token: "old_at",
+          refresh_token: "shared_rt",
+          expires_at: "2026-01-01T00:00:00Z",
+        },
+      });
+      const started = await storeGeneration();
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      const slowFetch = (async () => {
+        await slowGate;
+        return new Response(JSON.stringify({ access_token: "stale_at", expires_in: 3600 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+
+      const slowRefresh = refreshTokens("shared_rt", {
+        fetchImpl: slowFetch,
+        expectedGeneration: started,
+      });
+
+      // Simulate another process finishing a non-rotating refresh first.
+      await updateStore(started, async (read) => {
+        const { credentials } = await read();
+        return {
+          ...credentials,
+          oauth: { ...credentials.oauth!, access_token: "winner_at" },
+        };
+      });
+
+      releaseSlow();
+      await expect(slowRefresh).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+      expect((await readStore()).credentials.oauth?.access_token).toBe("winner_at");
+
+      // A sequential caller holding the stale generation also rejects before hitting the server.
+      const spyFetch = vi.fn(tokenFetch({ access_token: "never_at", expires_in: 3600 }));
+      await expect(
+        refreshTokens("shared_rt", { fetchImpl: spyFetch, expectedGeneration: started }),
+      ).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+      expect(spyFetch).not.toHaveBeenCalled();
+    });
+
+    it("commits a rotated refresh and preserves an unrelated api_key written during the refresh", async () => {
+      await writeStore({
+        oauth: {
+          access_token: "old_at",
+          refresh_token: "rt_1",
+          expires_at: "2026-01-01T00:00:00Z",
+          login_id: "login-a",
+        },
+      });
+      const started = await storeGeneration();
+      const fetchImpl = (async () => {
+        await updateStore(started, async (read) => ({
+          ...(await read()).credentials,
+          api_key: "hg_concurrent_key",
+        }));
+        return new Response(
+          JSON.stringify({ access_token: "rotated_at", refresh_token: "rt_2", expires_in: 3600 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      await refreshTokens("rt_1", { fetchImpl, expectedGeneration: started });
+      const { credentials } = await readStore();
+      expect(credentials.api_key).toBe("hg_concurrent_key");
+      expect(credentials.oauth).toMatchObject({
+        access_token: "rotated_at",
+        refresh_token: "rt_2",
+        login_id: "login-a",
+      });
+    });
+
+    it("delivers the committed storeGeneration to a caller that joins an already-in-flight refresh", async () => {
+      await writeStore({
+        oauth: {
+          access_token: "old_at",
+          refresh_token: "join_rt",
+          expires_at: "2026-01-01T00:00:00Z",
+          login_id: "login-join",
+        },
+      });
+      const started = await storeGeneration();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let calls = 0;
+      const fetchImpl = (async () => {
+        calls += 1;
+        await gate;
+        return new Response(
+          JSON.stringify({
+            access_token: "fresh_at",
+            refresh_token: "join_rt_2",
+            expires_in: 3600,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      const leader = refreshTokens("join_rt", { fetchImpl });
+      let waiterGen: string | undefined;
+      const waiter = refreshTokens("join_rt", {
+        fetchImpl,
+        expectedGeneration: started,
+        onPersisted: (gen) => {
+          waiterGen = gen;
+        },
+      });
+      release();
+      const [r1, r2] = await Promise.all([leader, waiter]);
+      expect(calls).toBe(1);
+      expect(r1.access_token).toBe("fresh_at");
+      expect(r2.access_token).toBe("fresh_at");
+      expect(waiterGen).toBe(await storeGeneration());
+      expect(waiterGen).not.toBe(started);
+    });
+
+    it("coalesces overlapping refreshes of the same OAuth grant even when an unrelated api_key write bumps the store generation", async () => {
+      await writeStore({
+        oauth: {
+          access_token: "old_at",
+          refresh_token: "coalesce_rt",
+          expires_at: "2026-01-01T00:00:00Z",
+          login_id: "login-coalesce",
+        },
+      });
+      const g1 = await storeGeneration();
+      let hitServer!: () => void;
+      const atServer = new Promise<void>((resolve) => {
+        hitServer = resolve;
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let calls = 0;
+      const fetchImpl = (async () => {
+        calls += 1;
+        hitServer();
+        await gate;
+        return new Response(
+          JSON.stringify({
+            access_token: "rotated_at",
+            refresh_token: "coalesce_rt_2",
+            expires_in: 3600,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      const first = refreshTokens("coalesce_rt", { fetchImpl, expectedGeneration: g1 });
+      await atServer;
+      const g2 = await updateStore(g1, async (read) => ({
+        ...(await read()).credentials,
+        api_key: "hg_side_key",
+      }));
+      let secondGen: string | undefined;
+      const second = refreshTokens("coalesce_rt", {
+        fetchImpl,
+        expectedGeneration: g2,
+        onPersisted: (gen) => {
+          secondGen = gen;
+        },
+      });
+      release();
+      const [t1, t2] = await Promise.all([first, second]);
+      expect(calls).toBe(1);
+      expect(t1.access_token).toBe("rotated_at");
+      expect(t2.access_token).toBe("rotated_at");
+      expect(secondGen).toBe(await storeGeneration());
+      const { credentials } = await readStore();
+      expect(credentials.api_key).toBe("hg_side_key");
+      expect(credentials.oauth?.access_token).toBe("rotated_at");
+    });
+
+    it("allows a caller resolved before an unrelated api_key write to join an in-flight refresh without LOGIN_CHANGED", async () => {
+      await writeStore({
+        oauth: {
+          access_token: "old_at",
+          refresh_token: "pre_key_rt",
+          expires_at: "2026-01-01T00:00:00Z",
+          login_id: "login-pre-key",
+        },
+      });
+      const g1 = await storeGeneration();
+      let hitServer!: () => void;
+      const atServer = new Promise<void>((resolve) => {
+        hitServer = resolve;
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let calls = 0;
+      const fetchImpl = (async () => {
+        calls += 1;
+        hitServer();
+        await gate;
+        return new Response(
+          JSON.stringify({
+            access_token: "fresh_at",
+            refresh_token: "pre_key_rt_2",
+            expires_in: 3600,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      const first = refreshTokens("pre_key_rt", {
+        fetchImpl,
+        expectedGeneration: g1,
+        expectedAccessToken: "old_at",
+      });
+      await atServer;
+      await updateStore(g1, async (read) => ({
+        ...(await read()).credentials,
+        api_key: "hg_unrelated_key",
+      }));
+      let preWriteCallerGen: string | undefined;
+      const second = refreshTokens("pre_key_rt", {
+        fetchImpl,
+        expectedGeneration: g1,
+        expectedAccessToken: "old_at",
+        onPersisted: (gen) => {
+          preWriteCallerGen = gen;
+        },
+      });
+      release();
+      const [t1, t2] = await Promise.all([first, second]);
+      expect(calls).toBe(1);
+      expect(t1.access_token).toBe("fresh_at");
+      expect(t2.access_token).toBe("fresh_at");
+      expect(preWriteCallerGen).toBe(await storeGeneration());
+      const { credentials } = await readStore();
+      expect(credentials.api_key).toBe("hg_unrelated_key");
+      expect(credentials.oauth?.access_token).toBe("fresh_at");
+    });
+
+    it("backfills login_id when refreshing a pre-upgrade OAuth grant", async () => {
+      await writeStore({
+        oauth: {
+          access_token: "legacy_at",
+          refresh_token: "legacy_rt",
+          expires_at: "2026-01-01T00:00:00Z",
+        },
+      });
+      const fetchImpl = tokenFetch({
+        access_token: "upgraded_at",
+        refresh_token: "upgraded_rt",
+        expires_in: 3600,
+      });
+      await refreshTokens("legacy_rt", { fetchImpl });
+      const { credentials } = await readStore();
+      expect(credentials.oauth?.access_token).toBe("upgraded_at");
+      expect(typeof credentials.oauth?.login_id).toBe("string");
+      expect(credentials.oauth?.login_id?.length).toBeGreaterThan(0);
     });
 
     it("leaves a login that replaced the refreshed one untouched", async () => {
@@ -452,11 +1007,11 @@ describe("auth/oauth", () => {
     it("opens the browser at the listener's start page", async () => {
       vi.mocked(openBrowser).mockClear();
       const startUrl = vi.fn((_signInPage: string) => "http://127.0.0.1:12345/oauth/start");
-      vi.mocked(startLoopback).mockResolvedValueOnce({
+      vi.mocked(startLoopback).mockImplementationOnce(async () => ({
         ...loopbackStub("60 minutes"),
         startUrl,
         result: Promise.reject(new Error("stop here")),
-      });
+      }));
 
       await expect(startAuthorizationCodeFlow()).rejects.toThrow("stop here");
 
@@ -490,10 +1045,10 @@ describe("auth/oauth", () => {
 
     it("states the listener's own limit while waiting", async () => {
       const log = vi.spyOn(console, "log").mockImplementation(() => {});
-      vi.mocked(startLoopback).mockResolvedValueOnce({
+      vi.mocked(startLoopback).mockImplementationOnce(async () => ({
         ...loopbackStub("7 minutes"),
         result: Promise.reject(new Error("stop here")),
-      });
+      }));
 
       await expect(startAuthorizationCodeFlow()).rejects.toThrow("stop here");
 
@@ -523,8 +1078,13 @@ describe("auth/oauth", () => {
     it("asks the sign-in page to pick the hinted workspace first", async () => {
       vi.mocked(openBrowser).mockClear();
       const body = { access_token: "new_at", expires_in: 3600 };
-      await startAuthorizationCodeFlow({ fetchImpl: tokenFetch(body), workspaceHint: "me0123" });
-      await startAuthorizationCodeFlow({ fetchImpl: tokenFetch(body) });
+      const confirmAccountSwitch = async () => true;
+      await startAuthorizationCodeFlow({
+        fetchImpl: tokenFetch(body),
+        workspaceHint: "me0123",
+        confirmAccountSwitch,
+      });
+      await startAuthorizationCodeFlow({ fetchImpl: tokenFetch(body), confirmAccountSwitch });
       const [hinted, plain] = vi.mocked(openBrowser).mock.calls.map(([url]) => new URL(url));
       expect(hinted?.searchParams.get("workspace_hint")).toBe("me0123");
       expect(plain?.searchParams.has("workspace_hint")).toBe(false);
@@ -566,6 +1126,11 @@ describe("auth/oauth", () => {
       expect(credentials.user).toEqual({
         email: "jane@example.com",
         username: "jdoe",
+        owner: {
+          type: "oauth",
+          login_id: credentials.oauth?.login_id,
+          verified: { email: "jane@example.com", username: "jdoe" },
+        },
       });
 
       // The unknown key is on a hidden slot — assert via the raw file.
@@ -578,13 +1143,11 @@ describe("auth/oauth", () => {
     const BOB = { username: "bob", email: "bob@example.com" };
     const revoked: string[] = [];
 
-    /** Answers the token exchange, the account read (null: unreachable) and revokes. */
+    /** Answers the token exchange, revokes, and the account read of the new sign-in (null: unreachable). */
     function signInAs(account: Record<string, unknown> | null): typeof fetch {
       return (async (url: string | URL | Request, init?: RequestInit) => {
         const target = String(url);
-        if (target.endsWith("/v3/users/me")) {
-          return account ? Response.json({ data: account }) : new Response("down", { status: 503 });
-        }
+        if (target.endsWith("/v3/users/me")) return accountRead(init, account);
         if (target.endsWith("/oauth/revoke")) {
           revoked.push(new URLSearchParams(String(init?.body)).get("token") ?? "");
           return new Response(null, { status: 200 });
@@ -593,10 +1156,22 @@ describe("auth/oauth", () => {
       }) as typeof fetch;
     }
 
+    function accountRead(
+      init: RequestInit | undefined,
+      account: Record<string, unknown> | null,
+    ): Response {
+      const who = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "");
+      if (who !== "new_at") return new Response("no", { status: 401 });
+      return account ? Response.json({ data: account }) : new Response("down", { status: 503 });
+    }
+
     async function signedInAsAlice(): Promise<void> {
       await writeStore({
-        oauth: { access_token: "alice_at" },
-        user: { username: "alice", email: "alice@example.com" },
+        oauth: { access_token: "alice_at", login_id: "alice-login" },
+        user: ownedProfile(
+          { username: "alice", email: "alice@example.com" },
+          { type: "oauth", login_id: "alice-login" },
+        ),
       });
     }
 
@@ -670,8 +1245,84 @@ describe("auth/oauth", () => {
       const { credentials } = await readStore();
       expect(user.username).toBe("bob");
       expect(credentials.oauth?.access_token).toBe("new_at");
-      expect(credentials.user).toEqual(BOB);
+      expect(credentials.user).toEqual({
+        ...BOB,
+        owner: { type: "oauth", login_id: credentials.oauth?.login_id, verified: BOB },
+      });
       expect(revoked).toEqual([]);
+    });
+
+    it("still stores a completed browser sign-in after a background refresh of the old login or an unrelated api_key write", async () => {
+      await writeStore({
+        oauth: { access_token: "alice_at", refresh_token: "alice_rt", login_id: "alice-session" },
+        user: ownedProfile(
+          { username: "alice", email: "alice@example.com" },
+          { type: "oauth", login_id: "alice-session" },
+        ),
+      });
+      const fetchWithBackgroundWrites = (async (
+        url: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const target = String(url);
+        if (target.endsWith("/v3/users/me")) {
+          // Simulate a background refresh rotating the old login's access token plus an api_key write.
+          await updateStore(await storeGeneration(), async (read) => ({
+            ...(await read()).credentials,
+            api_key: "hg_side_key",
+            oauth: {
+              ...(await read()).credentials.oauth!,
+              access_token: "alice_refreshed_at",
+              refresh_token: "alice_refreshed_rt",
+            },
+          }));
+          return Response.json({ data: { username: "alice", email: "alice@example.com" } });
+        }
+        if (target.endsWith("/oauth/revoke")) {
+          revoked.push(new URLSearchParams(String(init?.body)).get("token") ?? "");
+          return new Response(null, { status: 200 });
+        }
+        return Response.json({
+          access_token: "fresh_browser_at",
+          refresh_token: "fresh_browser_rt",
+        });
+      }) as typeof fetch;
+
+      await startAuthorizationCodeFlow({ fetchImpl: fetchWithBackgroundWrites });
+
+      const { credentials } = await readStore();
+      expect(credentials.oauth?.access_token).toBe("fresh_browser_at");
+      expect(credentials.api_key).toBe("hg_side_key");
+      expect(revoked).toEqual([]);
+    });
+
+    it("refuses to overwrite a newer sign-in or sign-out during the browser flow and revokes its tokens", async () => {
+      const fetchWithConcurrentSignInAndOut = (async (
+        url: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const target = String(url);
+        if (target.endsWith("/v3/users/me")) {
+          // Even sign-in followed by sign-out (back to absent) advances the store generation.
+          const g1 = await updateStore(await storeGeneration(), async () => ({
+            oauth: { access_token: "intervening_at" },
+          }));
+          await updateStore(g1, async () => null);
+          return Response.json({ data: BOB });
+        }
+        if (target.endsWith("/oauth/revoke")) {
+          revoked.push(new URLSearchParams(String(init?.body)).get("token") ?? "");
+          return new Response(null, { status: 200 });
+        }
+        return Response.json({ access_token: "late_at", refresh_token: "late_rt" });
+      }) as typeof fetch;
+
+      await expect(
+        startAuthorizationCodeFlow({ fetchImpl: fetchWithConcurrentSignInAndOut }),
+      ).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+
+      expect((await readStore()).source).toBe("absent");
+      expect(revoked).toEqual(["late_at", "late_rt"]);
     });
 
     it("asks nothing when the same account signs in again", async () => {
@@ -689,8 +1340,11 @@ describe("auth/oauth", () => {
 
     it("asks nothing when only the email names the same account, in another case", async () => {
       await writeStore({
-        oauth: { access_token: "alice_at" },
-        user: { email: "alice@example.com" },
+        oauth: { access_token: "alice_at", login_id: "alice-login" },
+        user: ownedProfile(
+          { email: "alice@example.com" },
+          { type: "oauth", login_id: "alice-login" },
+        ),
       });
       const confirmAccountSwitch = vi.fn(async () => false);
 
@@ -750,6 +1404,80 @@ describe("auth/oauth", () => {
       expect(revoked).toEqual(["new_at", "new_rt"]);
     });
 
+    // fails without the fix: an upgrade dropped the prompt for a saved profile that has no owner yet.
+    it("asks before replacing a login whose older profile names another account", async () => {
+      await writeStore({
+        oauth: { access_token: "alice_at" },
+        user: { username: "alice", email: "alice@example.com" },
+      });
+
+      await expect(startAuthorizationCodeFlow({ fetchImpl: signInAs(BOB) })).rejects.toThrow(
+        /bob@example\.com.*alice@example\.com.*auth logout/s,
+      );
+      expect((await readStore()).credentials.oauth?.access_token).toBe("alice_at");
+      expect(revoked).toEqual(["new_at", "new_rt"]);
+
+      const confirmAccountSwitch = vi.fn(async () => true);
+      await startAuthorizationCodeFlow({ fetchImpl: signInAs(BOB), confirmAccountSwitch });
+      expect(confirmAccountSwitch).toHaveBeenCalledWith("alice@example.com", "bob@example.com");
+    });
+
+    // fails without the fix: a renewed login saved its profile with no owner.
+    it("renews a login with no owned profile when its token says it is the same account", async () => {
+      const ALICE = { username: "alice", email: "alice@example.com" };
+      await writeStore({
+        oauth: { access_token: "alice_at" },
+        user: { email: "alice@example.com" },
+      });
+
+      await startAuthorizationCodeFlow({ fetchImpl: signInAs(ALICE) });
+      const { credentials } = await readStore();
+      expect(credentials.oauth?.access_token).toBe("new_at");
+      expect(credentials.user?.owner).toMatchObject({
+        type: "oauth",
+        login_id: credentials.oauth?.login_id,
+      });
+
+      await startAuthorizationCodeFlow({ fetchImpl: signInAs(ALICE) });
+      expect(revoked).toEqual([]);
+    });
+
+    describe("renewing a verified account", () => {
+      const ME = { username: "me", email: "me@example.com" };
+      const KEY_OWNER = { username: "keyowner", email: "key@example.com" };
+      const withKeyProfile = () =>
+        writeStore({
+          api_key: "hg_key",
+          api_key_id: "k1",
+          oauth: { access_token: "me_at", login_id: "me-login" },
+          user: ownedProfile(KEY_OWNER, { type: "api_key", api_key_id: "k1" }),
+        });
+
+      // fails without the fix: the saved API key's profile decided whether the renewal could be saved.
+      it("saves a renewal of exactly the verified account, whatever the saved profile says", async () => {
+        await withKeyProfile();
+        await startAuthorizationCodeFlow({ fetchImpl: signInAs(ME), sameAccountAs: "me" });
+        expect((await readStore()).credentials.oauth?.access_token).toBe("new_at");
+      });
+
+      it.each([
+        ["the saved API key's account", withKeyProfile, KEY_OWNER],
+        [
+          "another account, with no saved profile",
+          () => writeStore({ oauth: { access_token: "me_at" } }),
+          BOB,
+        ],
+        ["no username", withKeyProfile, { email: "me@example.com" }],
+      ])("refuses a renewal that returns %s", async (_label, setup, account) => {
+        await setup();
+        await expect(
+          startAuthorizationCodeFlow({ fetchImpl: signInAs(account), sameAccountAs: "me" }),
+        ).rejects.toThrow(/the account it was renewing/);
+        expect((await readStore()).credentials.oauth?.access_token).toBe("me_at");
+        expect(revoked).toEqual(["new_at", "new_rt"]);
+      });
+    });
+
     it("stores a first sign-in with its account, without asking", async () => {
       const confirmAccountSwitch = vi.fn(async () => false);
 
@@ -758,7 +1486,10 @@ describe("auth/oauth", () => {
       const { credentials } = await readStore();
       expect(confirmAccountSwitch).not.toHaveBeenCalled();
       expect(credentials.oauth?.access_token).toBe("new_at");
-      expect(credentials.user).toEqual(BOB);
+      expect(credentials.user).toEqual({
+        ...BOB,
+        owner: { type: "oauth", login_id: credentials.oauth?.login_id, verified: BOB },
+      });
     });
   });
 
@@ -795,8 +1526,36 @@ describe("auth/oauth", () => {
       expect(onDisk.user).toEqual({
         email: "new@example.com",
         future_user_field: "keep-user",
+        owner: {
+          type: "oauth",
+          login_id: onDisk.oauth.login_id,
+          verified: { email: "new@example.com" },
+        },
       });
       expect(onDisk.future_root_field).toEqual({ keep: true });
+    });
+
+    it("does not save over a sign-in or sign-out that landed after it started", async () => {
+      const path = (await import("./paths.js")).credentialPath();
+      await fs.writeFile(path, JSON.stringify({ oauth: { access_token: "old-at" } }), {
+        mode: 0o600,
+      });
+      const started = await storeGeneration();
+      const late = () =>
+        persistVerifiedOAuthSession(
+          { access_token: "late-at", refresh_token: "late-rt" },
+          { email: "late@example.com" },
+          started,
+        );
+
+      const newer = JSON.stringify({ oauth: { access_token: "newer-at" } });
+      await fs.writeFile(path, newer, { mode: 0o600 });
+      await expect(late()).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+      expect(await fs.readFile(path, "utf8")).toBe(newer);
+
+      await fs.rm(path);
+      await expect(late()).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+      await expect(fs.stat(path)).rejects.toMatchObject({ code: "ENOENT" });
     });
 
     it("recovers a corrupt credential file before installing a verified session", async () => {
@@ -814,7 +1573,14 @@ describe("auth/oauth", () => {
         access_token: "device-at",
         refresh_token: "device-rt",
       });
-      expect(onDisk.user).toEqual({ email: "new@example.com" });
+      expect(onDisk.user).toEqual({
+        email: "new@example.com",
+        owner: {
+          type: "oauth",
+          login_id: onDisk.oauth.login_id,
+          verified: { email: "new@example.com" },
+        },
+      });
     });
 
     it("polls pending and slow_down responses without persisting before identity verification", async () => {
@@ -1077,6 +1843,146 @@ describe("auth/oauth", () => {
         })) as typeof fetch;
 
       await expect(startDeviceAuthorizationFlow({ fetchImpl })).rejects.not.toThrow(marker);
+    });
+
+    it("allows a sign-in started with no saved OAuth after an unrelated API-key write, while still refusing after logout", async () => {
+      // Case 1: absent store + unrelated API-key write during browser sign-in.
+      const absentStart = await storeGeneration();
+      await writeStore({ api_key: "hg_concurrent_key" });
+      await persistVerifiedOAuthSession(
+        { access_token: "fresh_from_absent", refresh_token: "fresh_rt" },
+        { email: "a@example.com" },
+        absentStart,
+      );
+      const afterAbsent = await readStore();
+      expect(afterAbsent.credentials.oauth?.access_token).toBe("fresh_from_absent");
+      expect(afterAbsent.credentials.api_key).toBe("hg_concurrent_key");
+
+      // Case 2: API-key-only store + API-key update during browser sign-in.
+      await writeStore({ api_key: "hg_key_1" });
+      const apiOnlyStart = await storeGeneration();
+      await writeStore({ api_key: "hg_key_2" });
+      await persistVerifiedOAuthSession(
+        { access_token: "fresh_from_apikey", refresh_token: "fresh_rt_2" },
+        { email: "b@example.com" },
+        apiOnlyStart,
+      );
+      const afterApiOnly = await readStore();
+      expect(afterApiOnly.credentials.oauth?.access_token).toBe("fresh_from_apikey");
+      expect(afterApiOnly.credentials.api_key).toBe("hg_key_2");
+
+      // Case 3: API-key-only store + full logout during browser sign-in must still fail closed.
+      await writeStore({ api_key: "hg_before_logout" });
+      const beforeLogout = await storeGeneration();
+      await deleteStore();
+      await expect(
+        persistVerifiedOAuthSession(
+          { access_token: "stale_after_logout" },
+          { email: "c@example.com" },
+          beforeLogout,
+        ),
+      ).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+      expect((await readStore()).source).toBe("absent");
+    });
+
+    it("enforces same logout epoch at refresh entry and commit, and returns assigned login_id on legacy refresh", async () => {
+      // 1. Entry epoch check: logout + re-install of identical tokens fails closed before fetch.
+      await persistVerifiedOAuthSession(
+        { access_token: "same-at", refresh_token: "same-rt" },
+        { email: "a@example.com" },
+        await storeGeneration(),
+      );
+      const before = await readStore();
+      const genEpoch1 = await storeGeneration();
+      const loginId1 = before.credentials.oauth!.login_id!;
+
+      await deleteStore();
+      await writeStore({
+        oauth: {
+          access_token: "same-at",
+          refresh_token: "same-rt",
+          login_id: loginId1,
+          client_id: before.credentials.oauth!.client_id,
+          token_endpoint: before.credentials.oauth!.token_endpoint,
+        },
+      });
+      const entryFetch = vi.fn(
+        async () =>
+          new Response(JSON.stringify({ access_token: "should-not-run", expires_in: 3600 }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      );
+      await expect(
+        refreshTokens("same-rt", {
+          expectedGeneration: genEpoch1,
+          expectedAccessToken: "same-at",
+          expectedLoginId: loginId1,
+          fetchImpl: entryFetch,
+        }),
+      ).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+      expect(entryFetch).not.toHaveBeenCalled();
+
+      // 2. Commit epoch check: logout + re-install during /oauth/token fails closed at commit.
+      const genEpoch2 = await storeGeneration();
+      const commitFetch = vi.fn(async () => {
+        await deleteStore();
+        await writeStore({
+          oauth: {
+            access_token: "same-at",
+            refresh_token: "same-rt",
+            login_id: loginId1,
+            client_id: before.credentials.oauth!.client_id,
+            token_endpoint: before.credentials.oauth!.token_endpoint,
+          },
+        });
+        return new Response(
+          JSON.stringify({
+            access_token: "stale-refresh",
+            refresh_token: "stale-rt",
+            expires_in: 3600,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
+      await expect(
+        refreshTokens("same-rt", {
+          expectedGeneration: genEpoch2,
+          expectedAccessToken: "same-at",
+          expectedLoginId: loginId1,
+          fetchImpl: commitFetch,
+        }),
+      ).rejects.toMatchObject({ code: "LOGIN_CHANGED" });
+      expect((await readStore()).credentials.oauth?.access_token).toBe("same-at");
+
+      // 3. Legacy refresh (no login_id on disk): returns the newly assigned login_id matching disk.
+      await writeStore({
+        oauth: {
+          access_token: "legacy-at",
+          refresh_token: "legacy-rt",
+          client_id: before.credentials.oauth!.client_id,
+          token_endpoint: before.credentials.oauth!.token_endpoint,
+        },
+      });
+      const legacyGen = await storeGeneration();
+      const refreshed = await refreshTokens("legacy-rt", {
+        expectedGeneration: legacyGen,
+        expectedAccessToken: "legacy-at",
+        fetchImpl: vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                access_token: "legacy-refreshed",
+                refresh_token: "legacy-rt2",
+                expires_in: 3600,
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        ),
+      });
+      const diskLoginId = (await readStore()).credentials.oauth?.login_id;
+      expect(diskLoginId).toBeTruthy();
+      expect(refreshed.login_id).toBe(diskLoginId);
     });
   });
 });

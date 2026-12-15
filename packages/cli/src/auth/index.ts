@@ -11,7 +11,7 @@ export {
   hasPreservedUnknownData,
   isHeaderSafe,
   pinOAuthLoginId,
-  readStore,
+  readStoreSnapshot,
   readStoreSnapshotOrCorrupt,
   sameLogoutEpoch,
   sameOAuthSession,
@@ -26,7 +26,7 @@ export type {
   StoredUserInfo,
 } from "./store.js";
 
-export { isUserInfoEmpty, loadUserInfo, userDisplayName } from "./user.js";
+export { userDisplayName } from "./user.js";
 
 export { configDir, credentialPath } from "./paths.js";
 
