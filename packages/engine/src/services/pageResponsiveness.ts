@@ -1,4 +1,5 @@
 import type { CDPSession, Page, Protocol } from "puppeteer-core";
+import { HF_PAGE_PROGRESS_BINDING } from "@hyperframes/core";
 import { createStallClock } from "../utils/stallClock.js";
 
 function isPingTimeout(error: unknown): boolean {
@@ -59,6 +60,8 @@ export async function stalledSessionFailure(
     return sessionFailure(session, error);
   }
   const silentMs = await session.pageSilence();
+  // The watchdog may have fired, and cancelled the probe, during the await.
+  if (session.pageUnresponsive) return session.pageUnresponsive;
   return silentMs > 0
     ? new PageScriptBusyError(Math.max(silentMs, stallMs), {
         step: session.captureStep,
@@ -107,9 +110,9 @@ function formatBusyStack(
 }
 
 /**
- * Pings the page's main thread on its own CDP session. An answer or an error (no context during a navigation)
- * means the thread is free; no answer for `timeoutMs` calls `onUnresponsive` once. `silence` says how long the page
- * has left a ping unanswered, asking it once when none is out; 0 means it answered within one ping interval.
+ * Pings the page's main thread on its own CDP session. An answer, an error (between documents) or a progress report
+ * means it is working; none for `timeoutMs` calls `onUnresponsive` once. `silence` says how long the page has left a
+ * ping unanswered, asking it once when none is out; 0 means it answered within one ping interval.
  * On a trip it pauses the page (debugger on from attach, breakpoints off) and passes `onUnresponsive` its stack.
  */
 export function watchPageResponsive(
@@ -119,27 +122,47 @@ export function watchPageResponsive(
     pingEveryMs?: number;
     onUnresponsive: (busyStack: Promise<string>) => void;
   },
-): { stop: () => void; silence: () => Promise<number>; settle: () => Promise<void> } {
+): {
+  stop: () => void;
+  silence: () => Promise<number>;
+  settle: () => Promise<void>;
+  ready: Promise<void>;
+} {
   const { timeoutMs, onUnresponsive } = options;
   if (!(timeoutMs > 0)) {
-    return { stop: () => {}, silence: async () => 0, settle: async () => {} };
+    return {
+      stop: () => {},
+      silence: async () => 0,
+      settle: async () => {},
+      ready: Promise.resolve(),
+    };
   }
   const pingEveryMs = Math.min(options.pingEveryMs ?? PING_EVERY_MS, timeoutMs);
   let client: CDPSession | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let pinging: Promise<boolean> | null = null;
-  const clock = createStallClock();
+  const clock = createStallClock(() => performance.now());
   let stopped = false;
   const waiters: Array<() => void> = [];
+  const probes = new Set<() => void>();
   const engineScripts = new Map<string, string>();
   let debuggerOn = false;
   let readingStack = false;
   const notify = () => {
     while (waiters.length > 0) waiters.pop()!();
   };
+  let markReady = () => {};
+  const ready = new Promise<void>((resolve) => (markReady = resolve));
+  const registrationBound = setTimeout(() => markReady(), pingEveryMs);
+  const finishRegistration = () => {
+    clearTimeout(registrationBound);
+    markReady();
+  };
   const detach = () => {
     stopped = true;
     clearInterval(timer);
+    finishRegistration();
+    for (const cancel of [...probes]) cancel();
     void client?.detach().catch(() => {});
   };
   const stop = () => {
@@ -206,54 +229,88 @@ export function watchPageResponsive(
     void session.send("Debugger.resume").catch(() => {});
     return formatBusyStack(frames, engineScripts);
   };
-  const silence = async (): Promise<number> => {
-    // A short real wait reads an answer already on the socket first, so Node's own lag never counts as the page's.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    if (!client || stopped) return 0;
-    if (!pinging) ping(client);
-    const out = clock.idle(pingEveryMs);
-    if (out >= pingEveryMs) return out;
-    const answered = await Promise.race([
-      pinging!,
-      new Promise<false>((resolve) => setTimeout(() => resolve(false), pingEveryMs - out)),
-    ]);
-    return answered ? 0 : clock.idle(pingEveryMs);
+  const idleAfter = (answered: boolean) => {
+    const idle = clock.idle(pingEveryMs);
+    return answered || idle < pingEveryMs ? 0 : idle;
   };
-  const settle = async (): Promise<void> => {
-    if ((await silence()) === 0) return;
-    while (pinging && !stopped) {
-      await new Promise<void>((resolve) => waiters.push(resolve));
-    }
-  };
+  const probe = (owned?: Set<() => void>): Promise<number> =>
+    new Promise<number>((resolve) => {
+      let wait: ReturnType<typeof setTimeout> | undefined;
+      const finish = (silentMs: number) => {
+        if (!probes.delete(cancel)) return;
+        owned?.delete(cancel);
+        clearTimeout(wait);
+        resolve(silentMs);
+      };
+      const cancel = () => finish(0);
+      probes.add(cancel);
+      owned?.add(cancel);
+      // A short real wait reads an answer already on the socket first, so Node's own lag never counts as the page's.
+      wait = setTimeout(() => {
+        if (!client || stopped) return finish(0);
+        if (!pinging) ping(client);
+        const out = clock.idle(pingEveryMs);
+        if (out >= pingEveryMs) return finish(out);
+        // A timed-out ping is re-sent, so follow it: only an answer, the interval or a cancel ends the probe.
+        const follow = (answered: boolean) =>
+          answered ? finish(0) : probes.has(cancel) && void pinging?.then(follow);
+        void pinging!.then(follow);
+        wait = setTimeout(() => finish(idleAfter(false)), pingEveryMs - out);
+      }, 20);
+    });
+  const settle = (): Promise<void> =>
+    new Promise<void>((resolve) => {
+      const owned = new Set<() => void>();
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(giveUp);
+        const at = waiters.indexOf(wake);
+        if (at >= 0) waiters.splice(at, 1);
+        for (const cancel of [...owned]) cancel();
+        resolve();
+      };
+      const wake = () => (pinging && !stopped ? waiters.push(wake) : done());
+      const giveUp = setTimeout(done, timeoutMs);
+      void probe(owned).then((silentMs) => {
+        if (silentMs === 0 || !pinging || stopped) done();
+        else if (!settled) waiters.push(wake);
+      });
+    });
   // Nothing is timed until the session attaches: a page that can't be attached to is never called unresponsive.
   void Promise.resolve()
     .then(() => page.createCDPSession())
-    .then(
-      (session) => {
-        if (stopped) {
-          void session.detach().catch(() => {});
-          return;
-        }
-        client = session;
-        session.on("Debugger.scriptParsed", (event) => {
-          const engineScript = ENGINE_SCRIPT_URL.exec(event.url);
-          if (engineScript) engineScripts.set(event.scriptId, `hf:${engineScript[1]}`);
-        });
-        const resumePauseNotAwaited = () => {
-          if (!readingStack) void session.send("Debugger.resume").catch(() => {});
-        };
-        session.on("Debugger.paused", resumePauseNotAwaited);
-        void session.send("Debugger.enable").then(
-          () => {
-            debuggerOn = true;
-          },
-          () => {},
-        );
-        void session.send("Debugger.setBreakpointsActive", { active: false }).catch(() => {});
-        timer = setInterval(() => check(session), pingEveryMs);
-        timer.unref?.();
-      },
-      () => {},
-    );
-  return { stop, silence, settle };
+    .then((session) => {
+      if (stopped) {
+        void session.detach().catch(() => {});
+        return;
+      }
+      client = session;
+      session.on("Debugger.scriptParsed", (event) => {
+        const engineScript = ENGINE_SCRIPT_URL.exec(event.url);
+        if (engineScript) engineScripts.set(event.scriptId, `hf:${engineScript[1]}`);
+      });
+      const resumePauseNotAwaited = () => {
+        if (!readingStack) void session.send("Debugger.resume").catch(() => {});
+      };
+      session.on("Debugger.paused", resumePauseNotAwaited);
+      void session.send("Debugger.enable").then(
+        () => {
+          debuggerOn = true;
+        },
+        () => {},
+      );
+      void session.send("Debugger.setBreakpointsActive", { active: false }).catch(() => {});
+      session.on("Runtime.bindingCalled", (event: { name: string }) => {
+        if (event.name === HF_PAGE_PROGRESS_BINDING) clock.reset();
+      });
+      void session
+        .send("Runtime.enable")
+        .then(() => session.send("Runtime.addBinding", { name: HF_PAGE_PROGRESS_BINDING }))
+        .then(finishRegistration, finishRegistration);
+      timer = setInterval(() => check(session), pingEveryMs);
+      timer.unref?.();
+    }, finishRegistration);
+  return { stop, silence: () => probe(), settle, ready };
 }

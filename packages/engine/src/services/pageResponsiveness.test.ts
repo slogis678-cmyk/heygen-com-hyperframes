@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Page } from "puppeteer-core";
+import { HF_PAGE_PROGRESS_BINDING } from "@hyperframes/core";
 import {
   PageScriptBusyError,
   settlePageResponsivenessFailure,
@@ -41,6 +42,143 @@ describe("watchPageResponsive", () => {
     expect(onUnresponsive).toHaveBeenCalledTimes(1);
   });
 
+  // #10287: loading the page redrew a slow canvas 29 times in one stretch; each redraw finished, so it was not a hang.
+  it("counts silence from the page's last reported progress, not from the unanswered ping", async () => {
+    const listeners = new Map<string, (event: { name: string }) => void>();
+    const send = vi.fn((method: string) =>
+      method === "Runtime.evaluate" ? new Promise<never>(() => {}) : Promise.resolve({}),
+    );
+    const session = {
+      send,
+      detach: vi.fn(async () => {}),
+      on: (event: string, listener: (event: { name: string }) => void) =>
+        listeners.set(event, listener),
+      off: vi.fn(),
+    };
+    const page = { createCDPSession: async () => session } as unknown as Pick<
+      Page,
+      "createCDPSession"
+    >;
+    const onUnresponsive = vi.fn();
+    watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send.mock.calls.filter(([method]) => method.startsWith("Runtime.")).slice(0, 2)).toEqual(
+      [["Runtime.enable"], ["Runtime.addBinding", { name: HF_PAGE_PROGRESS_BINDING }]],
+    );
+
+    for (let at = 0; at < 120_000; at += 10_000) {
+      listeners.get("Runtime.bindingCalled")?.({ name: HF_PAGE_PROGRESS_BINDING });
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(onUnresponsive).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(onUnresponsive).toHaveBeenCalledTimes(1);
+  });
+
+  function redrawingPage(evaluate: () => Promise<unknown>) {
+    const listeners = new Map<string, (event: { name: string }) => void>();
+    const send = vi.fn((method: string) =>
+      method === "Runtime.evaluate" ? evaluate() : Promise.resolve({}),
+    );
+    const session = {
+      send,
+      detach: vi.fn(async () => {}),
+      on: (event: string, listener: (event: { name: string }) => void) =>
+        listeners.set(event, listener),
+      off: vi.fn(),
+    };
+    const page = { createCDPSession: async () => session } as unknown as Pick<
+      Page,
+      "createCDPSession"
+    >;
+    const redraw = () =>
+      listeners.get("Runtime.bindingCalled")?.({ name: HF_PAGE_PROGRESS_BINDING });
+    return { page, redraw };
+  }
+
+  it("ends a failed step's settle within its limit while redraws keep coming", async () => {
+    const { page, redraw } = redrawingPage(
+      () =>
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("Runtime.evaluate timed out.")), 5_000),
+        ),
+    );
+    const onUnresponsive = vi.fn();
+    const watch = watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive });
+    await vi.advanceTimersByTimeAsync(0);
+    const redraws = setInterval(redraw, 10_000);
+    let settled = false;
+    void watch.settle().then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(settled).toBe(true);
+    expect(onUnresponsive).not.toHaveBeenCalled();
+    clearInterval(redraws);
+    watch.stop();
+  });
+
+  it("ends a failed step's settle on elapsed time when the wall clock goes back", async () => {
+    const { page, redraw } = redrawingPage(
+      () =>
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("Runtime.evaluate timed out.")), 5_000),
+        ),
+    );
+    const watch = watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    const redraws = setInterval(redraw, 10_000);
+    let settled = false;
+    void watch.settle().then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(6_000);
+    vi.setSystemTime(Date.now() - 60_000);
+    await vi.advanceTimersByTimeAsync(34_000);
+    expect(settled).toBe(true);
+    clearInterval(redraws);
+    watch.stop();
+  });
+
+  it("leaves no timer behind when stopped while a failed step settles", async () => {
+    const { page } = redrawingPage(() => new Promise<never>(() => {}));
+    const watch = watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive: vi.fn() });
+    await vi.advanceTimersByTimeAsync(6_000);
+    let settled = false;
+    void watch.settle().then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(6_000);
+    watch.stop();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  const timesOutAfter = (ms: number) => () =>
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("Runtime.evaluate timed out.")), ms),
+    );
+
+  it.each([
+    ["never answers", () => new Promise<never>(() => {})],
+    ["times out its pings", timesOutAfter(1_000)],
+  ])(
+    "does not call the page silent when a redraw lands while it waits for a page that %s",
+    async (_, evaluate) => {
+      const { page, redraw } = redrawingPage(evaluate);
+      const watch = watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive: vi.fn() });
+      await vi.advanceTimersByTimeAsync(0);
+      const silent = watch.silence();
+      await vi.advanceTimersByTimeAsync(2_000);
+      redraw();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await silent).toBe(0);
+      watch.stop();
+    },
+  );
+
   it("never calls while the page answers, or errors because it is between documents", async () => {
     for (const answer of ["answers", "errors"] as const) {
       const { page, send } = pageThat(answer);
@@ -63,6 +201,47 @@ describe("watchPageResponsive", () => {
     expect(onUnresponsive).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(25_000);
     expect(onUnresponsive).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps asking through pings a shorter CDP timeout rejects, and calls the page silent after the interval", async () => {
+    const { page } = redrawingPage(timesOutAfter(1_000));
+    const watch = watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    let silentMs: number | undefined;
+    void watch.silence().then((ms) => (silentMs = ms));
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(silentMs).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(silentMs).toBeGreaterThanOrEqual(5_000);
+    watch.stop();
+  });
+
+  it("ends a probe that follows timed-out pings when stopped, and leaves no timer", async () => {
+    const { page } = redrawingPage(timesOutAfter(1_000));
+    const watch = watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    const silent = watch.silence();
+    await vi.advanceTimersByTimeAsync(2_500);
+    watch.stop();
+    expect(await silent).toBe(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("gives the watchdog's verdict when it fires while a stall check asks the page", async () => {
+    const { page } = pageThat("never");
+    const session: { pageUnresponsive?: PageScriptBusyError; pageSilence?: () => Promise<number> } =
+      {};
+    const watch = watchPageResponsive(page, {
+      timeoutMs: 5_000,
+      onUnresponsive: () => (session.pageUnresponsive = new PageScriptBusyError(5_000)),
+    });
+    session.pageSilence = watch.silence;
+    await vi.advanceTimersByTimeAsync(6_000);
+    const verdict = stalledSessionFailure(session, new Error("cancelled"), { stallMs: 20_000 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await verdict).toBe(session.pageUnresponsive);
+    expect(session.pageUnresponsive).toBeInstanceOf(PageScriptBusyError);
   });
 
   it("stops pinging once stopped, and a limit of 0 turns it off", async () => {
@@ -304,6 +483,80 @@ describe("settlePageResponsivenessFailure", () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(await settled).toBe(original);
     watch.stop();
+  });
+});
+
+describe("watchPageResponsive: every wait it starts ends, and ends its timers", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("settles a silent page within its limit and fires the watchdog on time when the wall clock goes back first", async () => {
+    const { page } = pageThat("never");
+    const onUnresponsive = vi.fn();
+    const watch = watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive });
+    await vi.advanceTimersByTimeAsync(10_000);
+    vi.setSystemTime(Date.now() - 60_000);
+    let settled = false;
+    void watch.settle().then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(settled).toBe(true);
+    expect(onUnresponsive).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves no timer behind when the page answers the settle's probe and the watch then stops", async () => {
+    const { page } = pageThat("answers");
+    const watch = watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive: () => {} });
+    await vi.advanceTimersByTimeAsync(0);
+    let settled = false;
+    void watch.settle().then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(settled).toBe(true);
+    watch.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([1, 3_000])(
+    "ends a probe and its timers when the watch stops %i ms into it",
+    async (intoMs) => {
+      const { page } = pageThat("never");
+      const watch = watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive: () => {} });
+      await vi.advanceTimersByTimeAsync(0);
+      let silentMs: number | undefined;
+      void watch.silence().then((ms) => (silentMs = ms));
+      await vi.advanceTimersByTimeAsync(intoMs);
+      watch.stop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(silentMs).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("gives up a settle on time while its probe still waits, and leaves only the ping timer", async () => {
+    const { page } = pageThat("never");
+    const watch = watchPageResponsive(page, { timeoutMs: 5_000, onUnresponsive: () => {} });
+    await vi.advanceTimersByTimeAsync(0);
+    let settled = false;
+    void watch.settle().then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(settled).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+    watch.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("is ready after one ping interval when the session never attaches, and leaves no timer", async () => {
+    const page = { createCDPSession: () => new Promise<never>(() => {}) } as unknown as Pick<
+      Page,
+      "createCDPSession"
+    >;
+    const watch = watchPageResponsive(page, { timeoutMs: 30_000, onUnresponsive: () => {} });
+    let ready = false;
+    void watch.ready.then(() => (ready = true));
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(ready).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ready).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
