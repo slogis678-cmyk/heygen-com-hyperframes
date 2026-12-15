@@ -15,6 +15,7 @@ import {
 } from "@hyperframes/share/projectSnapshot.mjs";
 import type { ShareService } from "../share/service.js";
 import { shareError } from "../share/errors.js";
+import { signInToWorkspace, switchRefused } from "./shareSwitch.js";
 import { localShareRequestAllowed } from "./shareBoundary.js";
 import { trackShareInteraction } from "../share/telemetry.js";
 import { shareEventInput } from "./shareEvents.js";
@@ -116,7 +117,10 @@ const defaultCreate: CreateService = async (path, progress) =>
     pinIdentity: true,
   });
 
-async function defaultLogin(): Promise<void> {
+type Login = (workspaceHint?: string) => Promise<(() => Promise<boolean>) | void>;
+
+async function defaultLogin(workspaceHint?: string) {
+  if (workspaceHint) return signInToWorkspace(workspaceHint);
   const { startAuthorizationCodeFlow } = await import("../auth/oauth.js");
   await startAuthorizationCodeFlow({ timeoutMs: 300_000 });
 }
@@ -125,7 +129,7 @@ export function mountShareRoutes(
   app: Hono,
   projectDir: string,
   create: CreateService = defaultCreate,
-  login: () => Promise<void> = defaultLogin,
+  login: Login = defaultLogin,
   track: typeof trackShareInteraction = trackShareInteraction,
 ): void {
   const routes = new Hono<{ Bindings: Partial<HttpBindings> }>();
@@ -298,19 +302,28 @@ export function mountShareRoutes(
     session: NonNullable<ReturnType<typeof sessions.get>>,
     token: string,
   ) {
+    let switched: (() => Promise<boolean>) | void = undefined;
     try {
       if (input.action === "login") {
-        await login();
+        switched = await login(input.space);
         session.reset();
       }
       const sharing = await session.get();
       const result = await executeAction(sharing, input);
       jobOwner = shareSessionKey(await sharing.checkSession());
-      current.result = await presentPortableShare(projectDir, result);
+      const presented = await presentPortableShare(projectDir, result);
+      if (switched && !(await switched())) throw switchRefused("moved");
+      current.result = presented;
       current.state = "done";
     } catch (error) {
-      current.error = await presentError(error, token);
-      current.state = "failed";
+      const saved = switched && (await switched());
+      if (saved)
+        jobOwner = await session
+          .get()
+          .then((sharing) => sharing.checkSession())
+          .then(shareSessionKey, () => jobOwner);
+      current.error = saved ? null : await presentError(error, token);
+      current.state = saved ? "done" : "failed";
     }
   }
   async function presentError(error: unknown, token: string) {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +23,7 @@ const state: ShareState = {
   manageUrl: "https://hyperframes.dev/shares",
   reviewId: null,
   reviewTitle: null,
+  heldSpaceId: null,
 };
 function fixture(dir = "/fixed/project") {
   const service: ShareService = {
@@ -49,7 +50,7 @@ function fixture(dir = "/fixed/project") {
   };
   const app = new Hono();
   const create = vi.fn(async () => service);
-  const login = vi.fn(async () => {});
+  const login = vi.fn(async (_space?: string): Promise<(() => Promise<boolean>) | void> => {});
   const track = vi.fn();
   mountShareRoutes(app, dir, create, login, track);
   return { app, service, create, login, track };
@@ -234,6 +235,80 @@ it.each(["off", "on", "access"] as const)(
     expect(service.run).not.toHaveBeenCalled();
   },
 );
+
+async function finishedSwitch(app: Hono, csrf: string, body: object) {
+  const started = await (await request(app, "actions", csrf, body)).json();
+  let job = started;
+  await vi.waitFor(async () => {
+    job = await (await request(app, `jobs/${started.id}`, csrf)).json();
+    expect(job.state).not.toBe("running");
+  });
+  return job;
+}
+
+it("reports a switch done only while the login it saved is still the one in effect", async () => {
+  const { app, login } = fixture();
+  const csrf = await token(app);
+  let current = true;
+  login.mockImplementation(async () => async () => current);
+
+  expect((await finishedSwitch(app, csrf, { action: "login", space: "team2" })).state).toBe("done");
+  current = false;
+  const moved = await finishedSwitch(app, csrf, { action: "login", space: "team2" });
+  expect(moved.state).toBe("failed");
+  expect(moved.result).toBeNull();
+  expect(moved.error.message).toContain("Another sign-in changed the workspace");
+  expect(login.mock.calls).toEqual([["team2"], ["team2"]]);
+});
+
+it("does not report a saved switch as failed when a read after it fails", async () => {
+  const { app, login, service } = fixture();
+  const csrf = await token(app);
+  login.mockImplementation(async () => async () => true);
+  vi.mocked(service.status).mockRejectedValueOnce(new Error("connection reset"));
+
+  const job = await finishedSwitch(app, csrf, { action: "login", space: "team2" });
+  expect(job.state).toBe("done");
+  expect(job.error).toBeNull();
+});
+
+it("does not report a switch that another sign-in moved while its status was read", async () => {
+  const { app, login, service } = fixture();
+  const csrf = await token(app);
+  let current = true;
+  login.mockImplementation(async () => async () => current);
+  vi.mocked(service.status).mockImplementation(async () => {
+    current = false;
+    return state;
+  });
+
+  const job = await finishedSwitch(app, csrf, { action: "login", space: "team2" });
+  expect(job.state).toBe("failed");
+  expect(job.result).toBeNull();
+});
+
+it("refuses a workspace switch a token from the environment would outrank, before any sign-in", async () => {
+  vi.stubEnv("HEYGEN_ACCESS_TOKEN", "env-token");
+  vi.stubEnv("HF_NO_BROWSER", "1");
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const { service } = fixture();
+  const app = new Hono();
+  mountShareRoutes(
+    app,
+    "/fixed/project",
+    vi.fn(async () => service),
+  );
+  const csrf = await token(app);
+  const started = await (
+    await request(app, "actions", csrf, { action: "login", space: "team2" })
+  ).json();
+  await vi.waitFor(async () => {
+    const job = await (await request(app, `jobs/${started.id}`, csrf)).json();
+    expect(job.error?.code).toBe("workspace_not_switched");
+  });
+});
 
 it("runs one browser sign-in job without returning credentials and verifies identity afterward", async () => {
   const { app, service, login, create } = fixture();
