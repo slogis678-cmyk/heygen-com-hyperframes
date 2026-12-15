@@ -1,8 +1,9 @@
 // The HyperFrames plan and credits the signed-in account holds, and the web pages that change them.
 import { randomUUID } from "node:crypto";
 import { AuthClient } from "../auth/client.js";
-import { persistFreshOAuth, startAuthorizationCodeFlow } from "../auth/oauth.js";
+import { persistFreshOAuth, revokeTokens, startAuthorizationCodeFlow } from "../auth/oauth.js";
 import { envCredentialVar, resolveCredential } from "../auth/resolver.js";
+import { storeGeneration } from "../auth/store.js";
 import { refreshIfNeeded, resolveCloudAuthHeaders, resolveCloudBaseUrl } from "../cloud/auth.js";
 import { trackBillingCheckoutReturnRefused } from "../telemetry/events.js";
 import { normalizeSkillSlug } from "../telemetry/skill.js";
@@ -90,14 +91,16 @@ async function signedInSpace(): Promise<string | undefined> {
   }
 }
 
-/** Signs in with the person's own space picked; `switching` runs just before the new login is stored. */
+/** Own-space sign-in: `switching` runs once the store accepts the login, `saveFailed` as soon as saving it fails. */
 export async function signInToOwnSpace(
   timeoutMs: number,
   stop: AbortSignal,
   switching: () => void,
+  saveFailed?: () => void,
 ): Promise<boolean> {
   const credential = await refreshIfNeeded(await resolveCredential());
   if (credential.type !== "oauth" || envCredentialVar(credential.source)) return false;
+  const started = credential.storeGeneration ?? (await storeGeneration());
   const { username } = await new AuthClient().getCurrentUser(credential);
   if (!username) return false;
   const { tokens } = await startAuthorizationCodeFlow({
@@ -106,9 +109,17 @@ export async function signInToOwnSpace(
     signal: stop,
     persist: false,
   });
-  stop.throwIfAborted();
-  switching();
-  await persistFreshOAuth(tokens);
+  try {
+    stop.throwIfAborted();
+    await persistFreshOAuth(tokens, started, { signal: stop, onAccepted: switching });
+  } catch (err) {
+    saveFailed?.();
+    await revokeTokens(tokens.access_token, { token_type_hint: "access_token" });
+    if (tokens.refresh_token) {
+      await revokeTokens(tokens.refresh_token, { token_type_hint: "refresh_token" });
+    }
+    throw err;
+  }
   return (await signedInSpace()) === username;
 }
 
